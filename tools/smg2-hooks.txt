@@ -1,0 +1,2 @@
+# Super Mario Galaxy 2: functions the port's layer (smg2.cpp) may replace,
+# beside wiikit's own (wiikit/runtime/hooks.txt).

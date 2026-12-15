@@ -1,0 +1,1221 @@
+diff --git a/runtime/disc.cpp b/runtime/disc.cpp
+index 356b1e4..432a650 100644
+--- a/runtime/disc.cpp
++++ b/runtime/disc.cpp
+@@ -104,7 +104,14 @@ size_t disc_read(uint64_t off, void* dst, size_t n) {
+             rt_log("disc: %s +%llX %llX", it->path.c_str(), (unsigned long long)(a - it->off), (unsigned long long)(b - a));
+         if (!f) {
+             if (log && std::strcmp(log, "all")) rt_log("disc: %s", it->path.c_str());
++#ifdef _WIN32
++            // files stay open, and Windows' C library allows 512 unless told
++            // otherwise: a game of thousands of files reads zeros after that
++            static const int limit = _setmaxstdio(8192);
++            (void)limit;
++#endif
+             f = std::fopen(it->path.c_str(), "rb");
++            if (!f) rt_log("disc: cannot open %s", it->path.c_str());
+         }
+         if (!f) continue;
+         _fseeki64(f, (int64_t)(a - it->off), SEEK_SET);
+diff --git a/runtime/gx.cpp b/runtime/gx.cpp
+index f3b4379..17a375c 100644
+--- a/runtime/gx.cpp
++++ b/runtime/gx.cpp
+@@ -563,7 +563,6 @@ size_t parse(const uint8_t* p, size_t n, bool in_dl) {
+         st.verts += count;
+         TRACE("DRAW %02X fmt %d n %u%s\n", op & 0xF8, op & 7, count, in_dl ? " (dl)" : "");
+         if (video && count) {
+-            if (bp[0xF4] >> 2 & 3) warn_once("Z texture (not drawn), op", bp[0xF4] >> 2 & 3);
+             if (g_vperf_on) {
+                 auto t0 = std::chrono::steady_clock::now();
+                 sync_textures();
+diff --git a/runtime/gxshader.cpp b/runtime/gxshader.cpp
+index e2519e6..a3bf05d 100644
+--- a/runtime/gxshader.cpp
++++ b/runtime/gxshader.cpp
+@@ -309,6 +309,13 @@ void fog(std::string& s, const uint32_t* bp) {
+          "    }\n";
+ }
+ 
++// The Z texture (BP 0xF4 bias, 0xF5 format and operation): the last stage's
++// texel is the depth (or is added to it), 8, 16 or 24 bits of it. With the
++// depth compared before texturing (BP 0x43 bit 6) it has no effect.
++uint32_t ztex_bits(const uint32_t* bp) {
++    return (bp[0xF5] >> 2 & 3) && !(bp[0x43] >> 6 & 1) ? bp[0xF5] & 15 : 0;
++}
++
+ std::string fragment_shader(const uint32_t* bp) {
+     std::string s = FS_HEAD;
+     uint32_t gen = bp[0x00], ntev = (gen >> 10 & 15) + 1, nind = gen >> 16 & 7, ntg = gen & 15;
+@@ -387,6 +394,13 @@ std::string fragment_shader(const uint32_t* bp) {
+         w(s, "        %s.rgb = rc;\n        %s.a = ra;\n    }\n", REG[cenv >> 22 & 3], REG[aenv >> 22 & 3]);
+     }
+     s += "    ivec4 fin = prev & 255;\n";
++    if (uint32_t zt = ztex_bits(bp)) {
++        static const char* texel[4] = {"tex.a", "(tex.a << 8 | tex.r)", "(tex.r << 16 | tex.g << 8 | tex.b)",
++                                       "(tex.r << 16 | tex.g << 8 | tex.b)"};
++        w(s, "    int zt = %s + u_alpha.w%s;\n", texel[zt & 3],
++          (zt >> 2) == 1 ? " + int(clamp(gl_FragCoord.z, 0.0, 1.0) * 16777215.0)" : "");
++        s += "    gl_FragDepth = float(zt & 0xFFFFFF) / 16777215.0;\n";
++    }
+     uint32_t at = bp[0xF3], c0 = at >> 16 & 7, c1 = at >> 19 & 7, logic = at >> 22 & 3;
+     if (!(c0 == 7 && c1 == 7 && logic != 2)) {
+         char t0[64], t1[64];
+@@ -431,6 +445,7 @@ int gx_shader_regs(const uint32_t* bp, const uint32_t* xf, uint8_t vflags, GxSha
+     for (uint32_t i = 0; i < 8; ++i) B(0xF6 + i, bp[0xF6 + i]);
+     B(0xF3, bp[0xF3] & 0xFFFF0000);
+     B(0x27, bp[0x27]);
++    if (uint32_t zt = ztex_bits(bp)) B(0xF5, zt);
+     B(0x42, bp[0x42] & 0x100);
+     if (bp[0xF1] >> 21 & 7) { B(0xF1, bp[0xF1] & 0xF00000); B(0xE8, bp[0xE8] & 0x400); }   // fog
+     else B(0xF1, 0);
+diff --git a/runtime/hw.cpp b/runtime/hw.cpp
+index fbd8e9f..64f8721 100644
+--- a/runtime/hw.cpp
++++ b/runtime/hw.cpp
+@@ -23,6 +23,7 @@
+ // logged with the guest function that made it: the to-do list of a new game.
+ // WIIKIT_DSPDBG=1 in the environment traces the DSP's mails and control.
+ #include "disc.h"
++#include "jaudio.h"
+ #include "rt.h"
+ #include "video.h"
+ #include <chrono>
+@@ -140,8 +141,8 @@ enum : uint16_t {
+ // The micro-codes, in high-level emulation:
+ //   ROM   after reset: announces itself (0x8071FEED), then takes a boot task
+ //         from the SDK's __DSP_boot_task, ten mails (0x80F3A001, IRAM
+-//         address, ..., 0x80F3D001, entry point), and starts it: always AX
+-//         so far
++//         address, ..., 0x80F3D001, entry point), and starts it: AX, or
++//         JAudio's if the code is that one (jaudio.cpp)
+ //   INIT  the 128-byte code __OSInitAudioSystem runs once: one mail, done
+ //   AX    the audio mixer. Init mail 0xDCD10000; then each audio frame the
+ //         SDK sends 0xBABE0000 | size and a command list address, and AX
+@@ -149,12 +150,13 @@ enum : uint16_t {
+ //         call the resume callback that prepares the next frame. ax.cpp
+ //         mixes each list, the Wii's or the GameCube's.
+ // Mails the DSP sends to the task manager come with a DSP interrupt.
+-enum class Ucode { ROM, INIT, AX };
++enum class Ucode { ROM, INIT, AX, JAUDIO };
+ uint16_t dsp_cr = DSP_HALT;
+ Ucode dsp_ucode = Ucode::ROM;
+ std::deque<uint32_t> dsp_to_cpu;                     // mails from the DSP
+ uint32_t dsp_from_cpu = 0;                           // the CPU's mailbox (bit 31: not yet taken)
+ int dsp_boot_mails = 0;
++uint32_t dsp_boot[10];                               // the boot task: [1] the code's address, [5] its length
+ bool dsp_cmdlist_next = false;
+ uint64_t dsp_frames = 0;
+ // When the AI interrupt was last raised and acknowledged (ai_tick paces a
+@@ -181,13 +183,21 @@ void dsp_start() {                                   // HALT went 1 -> 0: the mi
+     case Ucode::ROM: dsp_send(0x8071FEED, false); dsp_boot_mails = 0; break;
+     case Ucode::INIT: dsp_send(0x80544348, false); break;
+     case Ucode::AX: break;
++    case Ucode::JAUDIO: break;
+     }
+ }
+ void dsp_receive(uint32_t m) {                       // a mail from the CPU, taken at once
+     if (dsp_dbg) rt_log("dsp: <- cpu %08X (micro-code %d)", m, (int)dsp_ucode);
+     switch (dsp_ucode) {
+     case Ucode::ROM:
+-        if (++dsp_boot_mails == 10) {                // the boot task is complete: AX starts
++        if (dsp_boot_mails < 10) dsp_boot[dsp_boot_mails] = m;
++        if (++dsp_boot_mails == 10) {                // the boot task is complete: the code starts
++            if (jaudio_is(dsp_boot[1], dsp_boot[5] & 0xFFFF)) {
++                rt_log("dsp: JAudio's micro-code");
++                dsp_ucode = Ucode::JAUDIO;
++                jaudio_start(dsp_send);
++                break;
++            }
+             dsp_ucode = Ucode::AX;
+             dsp_cmdlist_next = false;
+             dsp_send(0xDCD10000, true);
+@@ -206,6 +216,7 @@ void dsp_receive(uint32_t m) {                       // a mail from the CPU, tak
+             rt_log("dsp: AX mail %08X", m);
+         }
+         break;
++    case Ucode::JAUDIO: jaudio_receive(m); break;
+     case Ucode::INIT:
+         rt_log("dsp: mail %08X to the init code", m);
+         break;
+diff --git a/runtime/jaudio.cpp b/runtime/jaudio.cpp
+new file mode 100644
+index 0000000..6e054ee
+--- /dev/null
++++ b/runtime/jaudio.cpp
+@@ -0,0 +1,459 @@
++// wiikit runtime - JAudio's DSP micro-code (JAudio2: the Super Mario Galaxy games).
++//
++// Nintendo's EAD games do not use the SDK's AX: JSystem brings a micro-code
++// of its own, with 64 voices in a table in main memory. Protocol, read from
++// the driver's side (JAudio2's dsptask, dspproc, JASDSPInterface and
++// JASAudioThread in the SMGCommunity decompilations, CC0):
++//
++//   boot      interrupt mail 0xDCD10000, then 0xF3551111, the "first mail"
++//   commands  a mail with the number of words (0 counts as 1), then the words:
++//     81xx     the tables: voices (0x180 bytes each), resampling filters,
++//              ADPCM coefficients, effect lines
++//     8Exx     the base of the sample memory
++//     82nnllll a frame of n subframes of 80 samples at mixer level l (4096 =
++//              1), its left and right buffers
++//     000g mmmm (count 0) the driver has updated voices 16g..16g+15; m is the
++//              map of the active ones. After g = 3 the DSP mixes a subframe
++//   replies   interrupt mail 0xDCD10004, then 0xF355xxxx: the high half of a
++//             finished command 81 or 8E, or 0xFFnn after each subframe
++//
++// The mixing is written from a disassembly of Super Mario Galaxy 2's
++// micro-code (tools/dspdis.py in the project that uses this), and keeps its
++// data memory `d`, at its addresses, since the voices and the effect lines
++// name their buses by them:
++//
++//   000 resampling filters (64 phases of 4), 100 waves, 200 a quarter sine,
++//   300 ADPCM coefficients, 3A8 the effect lines' parameters, 400 the voice
++//   in work, 520 the voice's 80 samples, 580 its source
++//   D00 D60  front left, right          F40 CA0  back left, right
++//   DC0 E20 E80 EE0  the effect lines: 8 samples of history, then 80
++//   BE0 C40  the back channels' part for the effects
++//   9A0  centre     FA0  the right alone, inverted
++//
++// Not done: the voices that read PCM from main memory (formats 32, 33), the
++// four-channel output, and the bus A00 (a sweeping delay no bus number names).
++#include "jaudio.h"
++#include "rt.h"
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++
++namespace {
++
++constexpr int kVoices = 64, N = 80;                  // N: a subframe's samples
++constexpr uint32_t kVoiceSize = 0x180;
++
++void (*send)(uint32_t mail, bool irq) = nullptr;
++uint32_t words[8];
++int want = 0, have = 0;                              // words of the command being received
++uint32_t voices = 0, fx_table = 0, samples = 0;      // guest addresses
++uint32_t out[2];
++int subframes = 0, done = 0;                         // of the current frame
++int32_t level = 0;
++int16_t d[0x1000];
++uint16_t fx_at[4];                                   // each effect line's block in its ring
++
++enum : int {                                         // d: a voice's words (JASDsp::TChannel, offset / 2)
++    V = 0x400,
++    ACTIVE = V, FINISHED = V + 1, PITCH = V + 2, START = V + 4, LOOPING = V + 5, PAUSE = V + 6, DELAY = V + 7,
++    BUS = V + 8,                                     // 6 of: bus, target volume, volume, delay
++    PAN = V + 0x28, FXMIX = V + 0x29, VOLUME = V + 0x2A, TARGET = V + 0x2B, AUTO = V + 0x2C,
++    FRAC = V + 0x30, KEPT = V + 0x32, LAST = V + 0x33,
++    POS = V + 0x34, ADDR = V + 0x38, LEFT = V + 0x3A,                  // 32 bits each
++    RESAMPLED = V + 0x3C, FIR_PAST = V + 0x40, IIR_PAST = V + 0x54, BLOCK = V + 0x58, Y2 = V + 0x66, Y1 = V + 0x67,
++    DELAYED = V + 0x77,                              // the last of them, backwards
++    FORMAT = V + 0x80, LOOP = V + 0x81, LOOP_Y1 = V + 0x82, LOOP_Y2 = V + 0x83, FILTER = V + 0x84, STOP = V + 0x85,
++    LOOP_START = V + 0x88, END = V + 0x8A, BASE = V + 0x8C,            // 32 bits each
++    FIR = V + 0x90, IIR = V + 0xA4,
++    VOICE = 0x520, SOURCE = 0x580,
++};
++
++uint16_t u(int a) { return (uint16_t)d[a]; }
++uint32_t get32(int a) { return (uint32_t)u(a) << 16 | u(a + 1); }
++void put32(int a, uint32_t v) { d[a] = (int16_t)(v >> 16); d[a + 1] = (int16_t)v; }
++int16_t sat(int64_t v) { return (int16_t)std::clamp<int64_t>(v, -32768, 32767); }
++int16_t q15(int64_t v) { return sat((v + 0x4000) >> 15); }             // rounded
++
++void fetch(int a, uint32_t from, int n) { for (int i = 0; i < n; ++i) d[a + i] = (int16_t)ld16(from + 2 * i); }
++void store(uint32_t to, int a, int n) { for (int i = 0; i < n; ++i) st16(to + 2 * i, (uint16_t)d[a + i]); }
++
++void reply(uint32_t what) {
++    send(0xDCD10004, true);
++    send(0xF3550000u | (what & 0xFFFF), false);
++}
++
++void mix(int from, int to, int32_t gain, int n = N) {                  // gain: 0x8000 = 1
++    for (int i = 0; i < n; ++i) d[to + i] = sat(d[to + i] + (int64_t)q15((int64_t)d[from + i] * gain));
++}
++
++void fir(int a, const int16_t* c, int taps) {        // in place: a's samples are those ahead
++    for (int i = 0; i < N; ++i) {
++        int64_t s = 0;
++        for (int k = 0; k < taps; ++k) s += (int64_t)d[a + i + k] * c[k];
++        d[a + i] = q15(s);
++    }
++}
++
++// ---- a voice's source --------------------------------------------------------------------------
++const uint8_t* sample_ptr(uint32_t at, uint32_t n) {
++    static const uint8_t silence[32] = {};
++    uint32_t a = samples + at;
++    if (at < 0x04000000 && (a >= 0x90000000u && a + n <= 0x94000000u)) return host(a);
++    if (a >= 0x80000000u && a + n <= 0x81800000u) return host(a);
++    return silence;
++}
++
++// Blocks of 16 samples: a byte of scale and predictor, then 4 (format 9) or
++// 2 (format 5) bits a sample.
++int decode(int blocks, int to) {
++    int format = d[FORMAT], bits = format == 5 ? 2 : 4;
++    uint32_t addr = get32(ADDR);
++    int32_t y1 = d[Y1], y2 = d[Y2];
++    for (; blocks > 0; --blocks, addr += (uint32_t)format) {
++        const uint8_t* b = sample_ptr(addr, 9);
++        int scale = b[0] >> 4;
++        const int16_t* c = &d[0x300 + 2 * (b[0] & 15)];
++        for (int i = 0; i < 16; ++i) {
++            int32_t v = (int16_t)(uint16_t)((uint32_t)b[1 + i * bits / 8] << (8 + i * bits % 8) & (0xFFFF0000u >> bits));
++            int32_t y = sat(((((int64_t)v << scale) >> 1) + c[0] * (int64_t)y1 + c[1] * (int64_t)y2) >> 11);
++            d[to++] = (int16_t)y;
++            y2 = y1;
++            y1 = y;
++        }
++    }
++    put32(ADDR, addr);
++    d[Y1] = (int16_t)y1;
++    d[Y2] = (int16_t)y2;
++    return to;
++}
++
++// LEFT is the samples up to the end but for the KEPT ones, decoded with the
++// last block and not used yet: the driver's music streamer reads (and edits)
++// both, and ADDR.
++void read_adpcm(int need, int to) {
++    if (d[START]) {
++        d[KEPT] = d[Y1] = d[Y2] = 0;
++        put32(LEFT, get32(END));
++        put32(ADDR, get32(BASE));
++    }
++    while (!d[FINISHED]) {
++        int kept = std::min<int>(d[KEPT], need);
++        std::copy_n(&d[BLOCK + 16 - d[KEPT]], std::max(kept, 0), &d[to]);
++        to += kept;
++        need -= kept;
++        d[KEPT] = (int16_t)(d[KEPT] - kept);
++        if (need <= 0) return;
++        int64_t left = get32(LEFT);
++        if (left >= need) {
++            int blocks = (need + 15) / 16;
++            int16_t last[16];
++            std::copy_n(decode(blocks, to) - 16 + d, 16, last);
++            int64_t after = left - blocks * 16;
++            d[KEPT] = (int16_t)((after >= 0 ? blocks * 16 : left) - need);
++            put32(LEFT, (uint32_t)std::max<int64_t>(after, 0));
++            int end = after < 0 ? (int)(get32(END) & 15) : 0;          // the sample ends inside the block
++            std::copy_n(last, end ? end : 16, &d[BLOCK + (end ? 16 - end : 0)]);
++            return;
++        }
++        if (left > 0) {
++            decode((int)(left + 15) / 16, to);
++            to += (int)left;
++            need -= (int)left;
++            put32(LEFT, 0);
++        }
++        uint32_t start = get32(LOOP_START);
++        if (!d[LOOP] || start >= get32(END)) { d[FINISHED] = 1; break; }
++        put32(ADDR, get32(BASE) + start / 16 * u(FORMAT));
++        d[Y1] = d[LOOP_Y1];
++        d[Y2] = d[LOOP_Y2];
++        decode(1, BLOCK);
++        int64_t rest = (int64_t)get32(END) - start;
++        d[KEPT] = (int16_t)(16 - (start & 15));
++        put32(LEFT, (uint32_t)std::max<int64_t>(rest - d[KEPT], 0));
++    }
++    std::fill_n(&d[to], need, (int16_t)0);
++}
++
++void pcm_seek() {
++    uint32_t pos = get32(POS);
++    put32(LEFT, get32(END) > pos ? get32(END) - pos : 0);
++    put32(ADDR, get32(BASE) + pos * (u(FORMAT) / 8));
++    d[LOOPING] = 0;
++}
++void read_pcm(int need, int to) {
++    uint32_t size = u(FORMAT) / 8;
++    if (d[START]) pcm_seek();
++    while (!d[FINISHED]) {
++        if (d[LOOPING]) {
++            if (!d[LOOP] || get32(LOOP_START) >= get32(END)) { d[FINISHED] = 1; break; }
++            put32(POS, get32(LOOP_START));
++            pcm_seek();
++        }
++        uint32_t left = get32(LEFT), n = std::min<uint32_t>(left, (uint32_t)need), addr = get32(ADDR);
++        for (uint32_t i = 0; i < n; ++i) {
++            const uint8_t* b = sample_ptr(addr + i * size, size);
++            d[to++] = (int16_t)(size == 1 ? b[0] << 8 : b[0] << 8 | b[1]);
++        }
++        need -= (int)n;
++        put32(ADDR, addr + n * size);
++        put32(LEFT, left - n);
++        if (left == n) d[LOOPING] = 1;
++        if (need <= 0) return;
++    }
++    std::fill_n(&d[to], need, (int16_t)0);
++}
++
++void resample() {                                    // SOURCE -> VOICE
++    int at = SOURCE - 4;
++    std::copy_n(&d[RESAMPLED], 4, &d[at]);
++    uint32_t pos = (uint32_t)u(FRAC) << 4, step = (uint32_t)u(PITCH) << 4;
++    for (int i = 0; i < N; ++i, pos += step) {
++        const int16_t* x = &d[at + (pos >> 16)];
++        if (step >= 4u << 16) { d[VOICE + i] = x[0]; continue; }
++        const int16_t* c = &d[pos >> 8 & 0xFC];
++        d[VOICE + i] = q15((int64_t)x[0] * c[0] + (int64_t)x[1] * c[1] + (int64_t)x[2] * c[2] + (int64_t)x[3] * c[3]);
++    }
++    d[LAST] = d[VOICE + N - 1];
++    d[FRAC] = (int16_t)(pos >> 4 & 0xFFF);
++    std::copy_n(&d[at + (pos >> 16)], 4, &d[RESAMPLED]);
++}
++
++void oscillator(int wave) {
++    static uint32_t noise = 0x2545F491;
++    uint32_t pos = u(FRAC), step = u(PITCH);
++    int shift = wave == 0 || wave == 2 ? 1 : wave == 3 ? 2 : wave == 1 ? 0 : 6;
++    pos <<= shift;
++    step = wave == 1 ? step >> 1 : step << (shift - 1);
++    for (int i = 0; i < N; ++i, pos += step) {
++        int16_t& o = d[VOICE + i];
++        switch (wave) {
++        case 0: case 2: o = pos >> 16 & 1 ? -0x4000 : 0x4000; break;   // square
++        case 3: o = pos >> 16 & 3 ? -0x4000 : 0x4000; break;           // pulse, a quarter
++        case 1: o = (int16_t)pos; break;                               // saw
++        case 4: o = d[0x140 + (pos >> 16 & 63)]; break;
++        case 6: o = d[PITCH]; break;
++        case 7: case 10: o = d[0x100 + (pos >> 16 & 63)]; break;
++        case 11: case 12: noise ^= noise << 13; noise ^= noise >> 17; noise ^= noise << 5; o = (int16_t)noise >> 1; break;
++        default: o = 0;
++        }
++    }
++    d[FRAC] = (int16_t)(pos >> shift);
++}
++
++// ---- its volumes -------------------------------------------------------------------------------
++// The volume moves by a step every 2 samples over the first 64. 0x10000 = 1.
++void add(int from, int bus, int32_t volume, int32_t change) {
++    if (!volume && !change) return;
++    int64_t v = (int64_t)volume << 16, step = ((int64_t)change << 16) >> 5;
++    for (int i = 0; i < N; ++i) {
++        d[bus + i] = sat(d[bus + i] + ((int64_t)d[from + i] * (int16_t)(v >> 16) >> 16));
++        if ((i & 1) && i < 64) v += step;
++    }
++}
++
++bool bus_ok(int b) { return b >= 0x900 && b + N <= 0x1000; }
++
++void mix_buses(int from) {                           // 6 buses with a volume each
++    int n = std::clamp<int>(d[DELAY], 0, 0x20);
++    for (int i = 0; i < n; ++i) d[from - 1 - i] = d[DELAYED - i];
++    if (d[STOP]) {                                   // fades by halves, then ends
++        int sum = 0;
++        for (int b = BUS; b < BUS + 24; b += 4) sum += d[b + 1] = (int16_t)(u(b + 2) >> 1);
++        if (!sum) d[FINISHED] = 1;
++    }
++    for (int b = BUS; b < BUS + 24; b += 4) {
++        int delay = d[b + 3] & 0xFF, goal = u(b + 3) >> 8;
++        if (delay != goal) d[b + 3] = (int16_t)(d[b + 3] + (goal > delay ? 1 : -1));
++        if (bus_ok(u(b)) && delay <= 0x20) add(from - delay, u(b), d[b + 2], d[b + 1] - d[b + 2]);
++        d[b + 2] = d[b + 1];
++    }
++    for (int i = 0; i < n; ++i) d[DELAYED - i] = d[from + N - 1 - i];
++}
++
++void mix_auto(int from) {                            // a volume, a place around and a part for the effects
++    if (d[STOP]) {
++        d[TARGET] = (int16_t)(u(VOLUME) >> 1);
++        if (!d[TARGET]) d[FINISHED] = 1;
++    }
++    auto sine = [](int i) { return (int32_t)d[0x200 + i]; };
++    int pan = u(PAN) >> 8 & 0x7F, back = u(PAN) & 0x7F;
++    int32_t right = sine(pan), left = sine(pan ^ 0x7F), rear = sine(back), front = sine(back ^ 0x7F);
++    int32_t place[4] = {left * front >> 15, right * front >> 15, left * rear >> 15, right * rear >> 15};
++    static const int dry[4] = {0xD00, 0xD60, 0xF40, 0xCA0}, wet[4] = {0xE80, 0xEE0, 0xBE0, 0xC40};
++    int32_t volume = d[VOLUME], change = d[TARGET] - d[VOLUME], fx = d[FXMIX];
++    for (int i = 0; i < 4; ++i) {
++        int32_t v = place[i] * volume >> 15, c = place[i] * change >> 15;
++        add(from, dry[i], v, c);
++        add(from, wet[i], v * fx >> 15, c * fx >> 15);
++    }
++    d[VOLUME] = d[TARGET];
++}
++
++void voice(int index) {
++    uint32_t v = voices + (uint32_t)index * kVoiceSize;
++    if (!ld16(v) || ld16(v + 2)) return;             // not active, or finished and not collected yet
++    fetch(V, v, kVoiceSize / 2);
++    static const bool dbg = std::getenv("WIIKIT_JADBG") != nullptr;    // each voice as it starts
++    if (dbg && d[START])
++        rt_log("jaudio: voice %2d: format %u, base %08X, %u samples, loop %u from %u, pitch %04X", index, u(FORMAT),
++               get32(BASE), get32(END), u(LOOP), get32(LOOP_START), u(PITCH));
++    int format = d[FORMAT];
++    if (d[PAUSE]) {
++        std::fill_n(&d[VOICE], N, d[LAST]);
++    } else if (format == 9 || format == 5 || format == 8 || format == 16) {
++        int need = (int)((u(FRAC) + (uint32_t)u(PITCH) * N) >> 12);
++        if (format == 9 || format == 5) read_adpcm(need, SOURCE);
++        else read_pcm(need, SOURCE);
++        resample();
++    } else {
++        static bool told = false;
++        if (format >= 32 && !told) { told = true; rt_log("jaudio: voices of format %d are silent", format); }
++        oscillator(format);
++    }
++
++    int from = VOICE;
++    if (int taps = d[FILTER] & 0x1F) {
++        from -= taps;
++        std::copy_n(&d[FIR_PAST], taps, &d[from]);
++        fir(from, &d[FIR], taps);
++        std::copy_n(&d[from + N], taps, &d[FIR_PAST]);
++    }
++    if ((d[FILTER] & 0x20) && (d[IIR] != 0x7FFF || d[IIR + 1] || d[IIR + 2] || d[IIR + 3])) {
++        int16_t x1 = d[IIR_PAST], x2 = d[IIR_PAST + 1], y1 = d[IIR_PAST + 2], y2 = d[IIR_PAST + 3];
++        for (int i = from; i < from + N; ++i) {
++            int16_t y = sat(((int64_t)d[IIR] * x1 + (int64_t)d[IIR + 1] * x2 + (int64_t)d[IIR + 2] * y1 + (int64_t)d[IIR + 3] * y2) >> 15);
++            x2 = x1; x1 = d[i];
++            y2 = y1; y1 = y;
++            d[i] = y;
++        }
++        d[IIR_PAST] = x1; d[IIR_PAST + 1] = x2; d[IIR_PAST + 2] = y1; d[IIR_PAST + 3] = y2;
++    }
++    if (d[AUTO]) mix_auto(from);
++    else mix_buses(from);
++    if (!d[PAUSE]) d[START] = 0;
++    store(v, V, 0x80);                               // what follows is the driver's alone
++}
++
++// ---- the effect lines --------------------------------------------------------------------------
++// Each is a ring of blocks in main memory: what comes out is filtered, then
++// sent to two buses, usually a front channel and the other line of its pair.
++constexpr int kLine = 0xDC0, kLineSize = 0x60;
++int fx_param(int line, int i) { return 0x3A8 + 16 * line + i; }
++
++void fx_begin() {
++    for (int l = 0; l < 4; ++l) {
++        int b = kLine + l * kLineSize;
++        std::copy_n(&d[b + N], 8, &d[b]);
++        std::fill_n(&d[b + 8], N, (int16_t)0);
++    }
++    for (int l = 0; l < 4; ++l) {
++        int b = kLine + l * kLineSize, on = u(fx_param(l, 0));
++        uint32_t ring = get32(fx_param(l, 2));
++        if (!on || !ring) continue;
++        fetch(SOURCE, ring + fx_at[l] * N * 2u, N);
++        mix(SOURCE, b + 8, 0x7FFF);
++        if (on & 1) fir(b, &d[fx_param(l, 8)], 8);
++        for (int s = 4; s <= 6; s += 2)
++            if (bus_ok(u(fx_param(l, s)))) mix(b, u(fx_param(l, s)), d[fx_param(l, s + 1)]);
++        if (on & 2) fir(b, &d[fx_param(l, 8)], 8);
++    }
++    mix(0xBE0, 0xE80, 0x7FFF);                       // the back channels' part; the right one 40 samples late
++    mix(0xBE0, 0xEE0, -0x47E0);
++    mix(0xC68, 0xE80, -0x47E0, 40);
++    mix(0xC68, 0xEE0, 0x7FFF, 40);
++    std::fill_n(&d[0xBE0], N, (int16_t)0);
++    std::fill_n(&d[0xC40], N, (int16_t)0);
++}
++void fx_end() {
++    mix(0xC40, 0xEA8, -0x47E0, 40);
++    mix(0xC40, 0xF08, 0x7FFF, 40);
++    for (int l = 0; l < 4; ++l) {
++        uint32_t ring = get32(fx_param(l, 2));
++        if (!d[fx_param(l, 0)] || !ring) continue;
++        store(ring + fx_at[l] * N * 2u, kLine + l * kLineSize, N);
++        if (++fx_at[l] >= u(fx_param(l, 1))) fx_at[l] = 0;
++    }
++}
++
++void subframe() {
++    if (done >= subframes) return;
++    std::fill_n(&d[0xD00], N, (int16_t)0);
++    std::fill_n(&d[0xD60], N, (int16_t)0);
++    // the back channels of the last subframe, encoded into the front ones
++    static const struct { int from; int32_t left, right; } back[2] = {{0xF40, 0x7FFF, -0x47E0}, {0xCA0, 0x47E0, -0x7FFF}};
++    for (auto& b : back) {
++        std::fill_n(&d[0xB00], N, (int16_t)0);
++        mix(b.from, 0xB00, 0x6784);
++        mix(0xB00, 0xD00, b.left);
++        mix(0xB00, 0xD60, b.right);
++    }
++    for (int b : {0xCA0, 0xF40, 0xFA0, 0x9A0}) std::fill_n(&d[b], N, (int16_t)0);
++    fx_begin();
++    if (voices)
++        for (int i = 0; i < kVoices; ++i) voice(i);
++    mix(0x9A0, 0xD00, 0x5A82);
++    mix(0x9A0, 0xD60, 0x5A82);
++    mix(0xFA0, 0xD60, -0x8000);
++    for (int c = 0; c < 2; ++c) {
++        int b = c ? 0xD60 : 0xD00;
++        for (int i = 0; i < N; ++i) d[b + i] = sat((int64_t)d[b + i] * level >> 12);
++        if (out[c]) store(out[c] + (uint32_t)done * N * 2, b, N);
++    }
++    fx_end();
++    ++done;
++    reply(0xFF00u | (uint32_t)(subframes - done));
++}
++
++void command() {
++    switch (words[0] >> 24 & 0x7F) {                 // bit 31 is the mailbox's own
++    case 0x01:
++        voices = words[1];
++        fetch(0x000, words[2], 0x280);
++        fetch(0x300, words[3], 0x20);
++        fx_table = words[4];
++        reply(words[0] >> 16);
++        break;
++    case 0x0E: samples = words[1] | 0x80000000u; reply(words[0] >> 16); break;
++    case 0x02:
++        subframes = words[0] >> 16 & 0xFF;
++        level = words[0] & 0xFFFF;
++        done = 0;
++        out[0] = words[1];
++        out[1] = words[2];
++        if (fx_table) fetch(fx_param(0, 0), fx_table, 0x40);
++        break;
++    case 0x00:
++        if ((words[0] >> 16 & 0xFF) == 3) subframe();
++        break;
++    default: rt_log("jaudio: command %08X", words[0]);
++    }
++}
++
++}  // namespace
++
++bool jaudio_is(uint32_t code, uint32_t bytes) {
++    for (uint32_t i = 0; i + 1 < bytes && bytes < 0x4000; i += 2)
++        if (ld16(code + i) == 0xF355) return true;   // the high half of its replies
++    return false;
++}
++
++void jaudio_start(void (*s)(uint32_t, bool)) {
++    send = s;
++    want = have = subframes = done = 0;
++    voices = fx_table = samples = 0;
++    std::memset(d, 0, sizeof d);
++    send(0xDCD10000, true);
++    send(0xF3551111, false);
++}
++
++void jaudio_receive(uint32_t m) {
++    if (!want) {
++        want = (int)(m & 0x7FFFFFFF);
++        if (want == 0) want = 1;
++        if (want > 8) { rt_log("jaudio: a command of %d words", want); want = 0; }
++        have = 0;
++        return;
++    }
++    words[have++] = m;
++    if (have == want) { want = 0; command(); }
++}
+diff --git a/runtime/jaudio.h b/runtime/jaudio.h
+new file mode 100644
+index 0000000..c07fc1f
+--- /dev/null
++++ b/runtime/jaudio.h
+@@ -0,0 +1,6 @@
++// wiikit runtime - JAudio's DSP micro-code (jaudio.cpp), driven by hw.cpp.
++#pragma once
++#include <cstdint>
++bool jaudio_is(uint32_t code, uint32_t bytes);       // the micro-code at this guest address is JAudio's
++void jaudio_start(void (*send)(uint32_t mail, bool irq));
++void jaudio_receive(uint32_t mail);
+diff --git a/runtime/rso.cpp b/runtime/rso.cpp
+index b65dca0..153bca9 100644
+--- a/runtime/rso.cpp
++++ b/runtime/rso.cpp
+@@ -79,5 +79,7 @@ void rso_install() {
+     if (!g_rso_nmodules) return;
+     orig_link = ppc_hook("RSOLinkListFixed", hle_RSOLinkListFixed);
+     orig_unlink = ppc_hook("RSOUnLinkList", hle_RSOUnLinkList);
+-    if (!orig_link || !orig_unlink) rt_die("RSO modules are recompiled but RSOLinkListFixed or RSOUnLinkList is not named");
++    if (!orig_link) rt_die("RSO modules are recompiled but RSOLinkListFixed is not named");
++    // a game that never unloads its modules has no RSOUnLinkList (the linker strips it)
++    if (!orig_unlink) rt_log("rso: no RSOUnLinkList: modules stay where they were first linked");
+ }
+diff --git a/runtime/rt.h b/runtime/rt.h
+index daf73d5..cb50c7b 100644
+--- a/runtime/rt.h
++++ b/runtime/rt.h
+@@ -92,6 +92,9 @@ void wpad_install();                               // WPAD/KPAD hooks
+ // KPADStatus's size in the game's SDK (KPADRead fills whole samples): 0xF0
+ // by default; the SDKs of 2006-07 have 0x84. The fields up to 0x5F agree.
+ void wpad_set_kpad_status_size(uint32_t size);
++// KPADRead gives all the samples since the last call at this rate (the
++// console's: 200 a second), not just one, the default (0).
++void wpad_set_sample_rate(int hz);
+ // The game plays with the Classic Controller: each channel's Remote holds
+ // one where video.cpp has one (video_classic), and says so to the game's
+ // connect and extension callbacks. A port's filter may change what a
+@@ -102,6 +105,7 @@ using WpadClassicFilter = void (*)(int chan, ClassicState& s);
+ void wpad_set_classic(bool on);
+ // A game that plays with the Remote and the Nunchuk: one on channel 0.
+ void wpad_set_nunchuk(bool on);
++bool wpad_nunchuk();                               // it does
+ void wpad_set_classic_filter(WpadClassicFilter f);
+ void wpad_filter_classic(int chan, ClassicState& s);  // the port's filter, if it has one
+ 
+diff --git a/runtime/runtime.cmake b/runtime/runtime.cmake
+index 1f97bc4..8a53490 100644
+--- a/runtime/runtime.cmake
++++ b/runtime/runtime.cmake
+@@ -10,7 +10,7 @@ set(_rt ${CMAKE_CURRENT_LIST_DIR})
+ add_library(wiikit_core OBJECT ${_rt}/core.cpp ${_rt}/mem.cpp ${_rt}/rso.cpp)
+ add_library(wiikit_stub OBJECT ${_rt}/services_stub.cpp)
+ add_library(wiikit_hw OBJECT ${_rt}/os.cpp ${_rt}/hw.cpp ${_rt}/gx.cpp ${_rt}/ios.cpp ${_rt}/sysconf.cpp
+-            ${_rt}/disc.cpp ${_rt}/boot.cpp ${_rt}/wpad.cpp ${_rt}/ax.cpp ${_rt}/audio.cpp
++            ${_rt}/disc.cpp ${_rt}/boot.cpp ${_rt}/wpad.cpp ${_rt}/ax.cpp ${_rt}/jaudio.cpp ${_rt}/audio.cpp
+             ${_rt}/video.cpp ${_rt}/gxshader.cpp ${_rt}/gxtex.cpp)
+ find_package(SDL3 REQUIRED CONFIG)
+ target_link_libraries(wiikit_hw PUBLIC SDL3::SDL3)
+diff --git a/runtime/video.cpp b/runtime/video.cpp
+index 8fa3ddb..67715ff 100644
+--- a/runtime/video.cpp
++++ b/runtime/video.cpp
+@@ -22,6 +22,7 @@
+ #include <cstddef>
+ #include <cstdlib>
+ #include <chrono>
++#include <cctype>
+ #include <cmath>
+ #include <condition_variable>
+ #include <cstring>
+@@ -625,6 +626,7 @@ void set_ps_uniforms() {
+     u.alpha[0] = (int32_t)(bp[0xF3] & 255);
+     u.alpha[1] = (int32_t)(bp[0xF3] >> 8 & 255);
+     u.alpha[2] = (int32_t)(bp[0x42] & 255);
++    u.alpha[3] = (int32_t)(bp[0xF4] & 0xFFFFFF);               // the Z texture's bias
+     for (int m = 0; m < 8; ++m) {
+         uint32_t img0 = bp[0x88 + (m & 3) + (m >= 4 ? 0x20 : 0)];
+         u.texdim[m][0] = 1.0f / (float)(((img0 & 0x3FF) + 1) * 128);
+@@ -1042,7 +1044,9 @@ Rect picture_rect(float w, float h) {
+ // (video_classic); a file without one takes the defaults' for it.
+ // a key or a mouse button (mask); drag: only while the mouse moves fast with the button held;
+ // classic: bits are the Classic's (KPAD's bits, and the sticks' directions from kStick)
+-struct Binding { SDL_Scancode key; uint32_t mouse; uint32_t bits; bool shake; bool drag; bool classic; };
++// pad: a gamepad's button (SDL_GamepadButton), kPadLT, kPadRT, or -1: the [Gamepad] section's
++struct Binding { SDL_Scancode key; uint32_t mouse; uint32_t bits; bool shake; bool drag; bool classic; int pad; };
++constexpr int kPadLT = 100, kPadRT = 101;           // the triggers, as buttons
+ // not Remote buttons: the Remote raised, pointing up (PadState::tilt)
+ constexpr uint32_t kRaisePlus = 1u << 24, kRaiseMinus = 1u << 25;
+ constexpr uint32_t kWalk = 1u << 26;                // the Nunchuk's stick at half its travel
+@@ -1055,6 +1059,7 @@ std::vector<Binding> bindings;
+ int keys_input = INPUT_MODE_AUTO;                        // the key file's Input
+ bool face_by_label = false;                         // the key file's Face Buttons = Label
+ float dead_zone = 0.15f;                            // the key file's Dead Zone: of the sticks' travel, radial
++float nun_dead_zone = 0.15f, pointer_speed = 1.0f;  // the [Gamepad] section's
+ 
+ const char* DEFAULT_KEYS =
+     "# wiiboot's keys: each Wii Remote button, then the keys and mouse buttons that press it.\n"
+@@ -1111,15 +1116,69 @@ const char* DEFAULT_KEYS =
+     "Right Stick Left  =\n"
+     "Right Stick Right =\n";
+ 
++// The same for a game that plays with the Remote and the Nunchuk: the stick
++// under the left hand, the Remote's D-pad on the arrows.
++const char* DEFAULT_KEYS_NUNCHUK =
++    "# wiiboot's keys: each button of the Wii Remote and the Nunchuk, then the keys and mouse buttons that press it.\n"
++    "# Keys by SDL's names (https://wiki.libsdl.org/SDL3/SDL_Scancode): A..Z, 0..9, Return,\n"
++    "# Space, Tab, Backspace, Left Shift, Up, Down, Left, Right, Keypad Enter, F1..F10...\n"
++    "# Mouse buttons: Mouse Left, Mouse Right, Mouse Middle, Mouse X1, Mouse X2; Drag Left, Drag Right,\n"
++    "# Drag Middle: the button held and the mouse moving fast (a swing: Shake = Drag Left).\n"
++    "# The mouse is the Remote's pointer. Walk: the stick at half its travel while held.\n"
++    "# Fixed: Esc (the pause box), F11 and Alt+Enter (fullscreen), F12 (trace a frame's GX commands). Delete the file for the defaults.\n"
++    "Stick Up    = W\n"
++    "Stick Down  = S\n"
++    "Stick Left  = A\n"
++    "Stick Right = D\n"
++    "Walk  = Left Ctrl\n"
++    "A     = Space, Return, Keypad Enter, Mouse Left\n"
++    "B     = Mouse Right, Backspace\n"
++    "Shake = E, Mouse Middle\n"
++    "Z     = Left Shift\n"
++    "C     = C\n"
++    "Up    = Up\n"
++    "Down  = Down\n"
++    "Left  = Left\n"
++    "Right = Right\n"
++    "Plus  = Tab\n"
++    "Minus = Q\n"
++    "1     = 1\n"
++    "2     = 2\n"
++    "\n"
++    "[Gamepad]\n"
++    "# The first gamepad as the Remote and the Nunchuk, with the keys and the mouse: its left stick is the\n"
++    "# Nunchuk's, its right stick moves the pointer (the mouse takes it back when it moves), and a press of the\n"
++    "# right stick puts the pointer at the centre. The pad's buttons by place, whatever is printed on them: South,\n"
++    "# East, West, North, Left Shoulder, Right Shoulder, Left Trigger, Right Trigger, Left Stick, Pad Up, Pad Down,\n"
++    "# Pad Left, Pad Right, Start, Back, Guide.\n"
++    "# Dead Zone: how far the sticks move before they count, of their travel. Pointer Speed: 1 crosses the\n"
++    "# screen's width in about a second.\n"
++    "Dead Zone     = 0.15\n"
++    "Pointer Speed = 1\n"
++    "A     = South\n"
++    "B     = Right Trigger, East\n"
++    "Shake = West, Right Shoulder\n"
++    "Z     = Left Trigger\n"
++    "C     = Left Shoulder\n"
++    "Up    = Pad Up\n"
++    "Down  = Pad Down\n"
++    "Left  = Pad Left\n"
++    "Right = Pad Right\n"
++    "Plus  = Start\n"
++    "Minus = Back\n"
++    "1     =\n"
++    "2     =\n";
++
+ std::string trim(const std::string& t) {
+     size_t a = t.find_first_not_of(" \t\r"), b = t.find_last_not_of(" \t\r");
+     return a == std::string::npos ? std::string() : t.substr(a, b - a + 1);
+ }
+ 
+ // The bindings of a key file's text: the Remote's lines (before any section,
+-// or under [Wii Remote]) if remote, the [Classic Controller] section's if
+-// classic. True if the text has a Classic section.
+-bool parse_keys(const std::string& text, const std::string& path, bool remote, bool classic) {
++// or under [Wii Remote]), the [Classic Controller] section's and the
++// [Gamepad] section's, those that `want` names. Returns the sections the text has.
++enum : unsigned { SEC_REMOTE = 1, SEC_CLASSIC = 2, SEC_GAMEPAD = 4 };
++unsigned parse_keys(const std::string& text, const std::string& path, unsigned want) {
+     struct Btn { const char* name; uint32_t bits; };
+     static const Btn buttons[] = {{"A", 0x0800}, {"B", 0x0400}, {"Up", 0x0008}, {"Down", 0x0004},
+                                   {"Left", 0x0001}, {"Right", 0x0002}, {"Plus", 0x0010}, {"Minus", 0x1000},
+@@ -1139,7 +1198,15 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
+     static const Btn mice[] = {{"Mouse Left", SDL_BUTTON_LMASK}, {"Mouse Right", SDL_BUTTON_RMASK},
+                                {"Mouse Middle", SDL_BUTTON_MMASK}, {"Mouse X1", SDL_BUTTON_X1MASK},
+                                {"Mouse X2", SDL_BUTTON_X2MASK}};
+-    bool in_classic = false, has_classic = false;
++    static const struct { const char* name; int pad; } pads[] = {
++        {"South", SDL_GAMEPAD_BUTTON_SOUTH}, {"East", SDL_GAMEPAD_BUTTON_EAST}, {"West", SDL_GAMEPAD_BUTTON_WEST},
++        {"North", SDL_GAMEPAD_BUTTON_NORTH}, {"Left Shoulder", SDL_GAMEPAD_BUTTON_LEFT_SHOULDER},
++        {"Right Shoulder", SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER}, {"Left Trigger", kPadLT}, {"Right Trigger", kPadRT},
++        {"Left Stick", SDL_GAMEPAD_BUTTON_LEFT_STICK}, {"Pad Up", SDL_GAMEPAD_BUTTON_DPAD_UP},
++        {"Pad Down", SDL_GAMEPAD_BUTTON_DPAD_DOWN}, {"Pad Left", SDL_GAMEPAD_BUTTON_DPAD_LEFT},
++        {"Pad Right", SDL_GAMEPAD_BUTTON_DPAD_RIGHT}, {"Start", SDL_GAMEPAD_BUTTON_START},
++        {"Back", SDL_GAMEPAD_BUTTON_BACK}, {"Guide", SDL_GAMEPAD_BUTTON_GUIDE}};
++    unsigned section = SEC_REMOTE, has = SEC_REMOTE;
+     size_t start = 0;
+     for (int line = 1; start < text.size(); ++line) {
+         size_t end = text.find('\n', start);
+@@ -1149,13 +1216,15 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
+         if (l.empty() || l[0] == '#') continue;
+         if (l[0] == '[') {
+             std::string sec = trim(l.substr(1, l.find(']') - 1));
+-            in_classic = SDL_strcasecmp(sec.c_str(), "Classic Controller") == 0 || SDL_strcasecmp(sec.c_str(), "Classic") == 0;
+-            has_classic |= in_classic;
+-            if (!in_classic && SDL_strcasecmp(sec.c_str(), "Wii Remote") != 0 && SDL_strcasecmp(sec.c_str(), "Remote") != 0)
+-                rt_log("video: %s:%d: no section [%s] ([Wii Remote], [Classic Controller])", path.c_str(), line, sec.c_str());
++            auto is = [&](const char* n) { return SDL_strcasecmp(sec.c_str(), n) == 0; };
++            section = is("Classic Controller") || is("Classic") ? SEC_CLASSIC : is("Gamepad") ? SEC_GAMEPAD : SEC_REMOTE;
++            has |= section;
++            if (section == SEC_REMOTE && !is("Wii Remote") && !is("Remote"))
++                rt_log("video: %s:%d: no section [%s] ([Wii Remote], [Gamepad], [Classic Controller])", path.c_str(), line, sec.c_str());
+             continue;
+         }
+-        if (in_classic ? !classic : !remote) continue;
++        if (!(want & section)) continue;
++        const bool in_classic = section == SEC_CLASSIC;
+         size_t eq = l.find('=');
+         std::string lhs = eq == std::string::npos ? l : trim(l.substr(0, eq));
+         std::string rest = eq == std::string::npos ? std::string() : trim(l.substr(eq + 1));
+@@ -1180,6 +1249,16 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
+                 continue;
+             }
+         }
++        if (section == SEC_GAMEPAD && eq != std::string::npos) {
++            if (SDL_strcasecmp(lhs.c_str(), "Dead Zone") == 0) {
++                nun_dead_zone = std::clamp((float)std::atof(rest.c_str()), 0.0f, 0.9f);
++                continue;
++            }
++            if (SDL_strcasecmp(lhs.c_str(), "Pointer Speed") == 0) {
++                pointer_speed = std::clamp((float)std::atof(rest.c_str()), 0.1f, 10.0f);
++                continue;
++            }
++        }
+         const Btn* b = nullptr;
+         if (eq != std::string::npos) {
+             if (in_classic) {
+@@ -1203,7 +1282,14 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
+             std::string name = trim(rest.substr(p, q - p));
+             p = q + 1;
+             if (name.empty()) continue;
+-            Binding k{SDL_SCANCODE_UNKNOWN, 0, b->bits, !in_classic && b->bits == 0, false, in_classic};
++            Binding k{SDL_SCANCODE_UNKNOWN, 0, b->bits, !in_classic && b->bits == 0, false, in_classic, -1};
++            if (section == SEC_GAMEPAD) {
++                for (auto& m : pads)
++                    if (SDL_strcasecmp(name.c_str(), m.name) == 0) k.pad = m.pad;
++                if (k.pad < 0) rt_log("video: %s:%d: no gamepad button named \"%s\"", path.c_str(), line, name.c_str());
++                else bindings.push_back(k);
++                continue;
++            }
+             for (const Btn& m : mice)
+                 if (SDL_strcasecmp(name.c_str(), m.name) == 0) k.mouse = m.bits;
+             static const Btn drags[] = {{"Drag Left", SDL_BUTTON_LMASK}, {"Drag Right", SDL_BUTTON_RMASK},
+@@ -1215,25 +1301,28 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
+             bindings.push_back(k);
+         }
+     }
+-    return has_classic;
++    return has;
+ }
+ 
+ void load_keys(const std::string& path) {
+     std::string text;
++    const char* defaults = wpad_nunchuk() ? DEFAULT_KEYS_NUNCHUK : DEFAULT_KEYS;
+     if (FILE* f = std::fopen(path.c_str(), "rb")) {
+         char buf[4096];
+         for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) text.append(buf, n);
+         std::fclose(f);
+     } else {
+-        text = DEFAULT_KEYS;
++        text = defaults;
+         if (FILE* out = std::fopen(path.c_str(), "wb")) {
+-            std::fputs(DEFAULT_KEYS, out);
++            std::fputs(defaults, out);
+             std::fclose(out);
+             rt_log("video: wrote the default keys to %s", path.c_str());
+         }
+     }
+     bindings.clear();
+-    if (!parse_keys(text, path, true, true)) parse_keys(DEFAULT_KEYS, "(the default keys)", false, true);
++    unsigned has = parse_keys(text, path, SEC_REMOTE | SEC_CLASSIC | SEC_GAMEPAD);
++    if (!(has & SEC_CLASSIC)) parse_keys(DEFAULT_KEYS, "(the default keys)", SEC_CLASSIC);
++    if (!(has & SEC_GAMEPAD)) parse_keys(DEFAULT_KEYS_NUNCHUK, "(the default keys)", SEC_GAMEPAD);
+ }
+ 
+ // ---- gamepads, as Classic Controllers ----------------------------------------------------------
+@@ -1272,7 +1361,7 @@ float axis(SDL_Gamepad* g, SDL_GamepadAxis a) { return std::clamp(SDL_GetGamepad
+ 
+ // a stick through the dead zone (radial, the rest of the travel rescaled to
+ // 0..1), y up
+-void stick(SDL_Gamepad* g, SDL_GamepadAxis ax, SDL_GamepadAxis ay, float& x, float& y) {
++void stick(SDL_Gamepad* g, SDL_GamepadAxis ax, SDL_GamepadAxis ay, float& x, float& y, float dead_zone) {
+     x = axis(g, ax);
+     y = -axis(g, ay);
+     float m = std::hypot(x, y);
+@@ -1314,8 +1403,8 @@ ClassicState classic_from_pad(SDL_Gamepad* g) {
+     if (axis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.5f) s.buttons |= CL_ZR;
+     s.lt = s.buttons & CL_L ? 1.0f : 0.0f;
+     s.rt = s.buttons & CL_R ? 1.0f : 0.0f;
+-    stick(g, SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, s.lx, s.ly);
+-    stick(g, SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, s.rx, s.ry);
++    stick(g, SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, s.lx, s.ly, dead_zone);
++    stick(g, SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, s.rx, s.ry, dead_zone);
+     return s;
+ }
+ 
+@@ -1348,12 +1437,92 @@ void update_rumble() {
+     }
+ }
+ 
++// WIIKIT_VPAD="60:lefty=-1 62:lefty=0 63:a=1 63.2:a=0": a virtual gamepad,
++// its axes (leftx lefty rightx righty lefttrigger righttrigger) and buttons set at each time
++// (seconds from start) and kept: the gamepad's whole path, without one and
++// without the focus. WIIKIT_VPAD=@FILE: the same from a file read as it
++// grows, the times of each added part counted from when it is read: a run
++// steered while it goes.
++void update_virtual_pad() {
++    static const char* script = std::getenv("WIIKIT_VPAD");
++    if (!script) return;
++    static SDL_Joystick* joy = nullptr;
++    static const Clock::time_point t0 = Clock::now();
++    struct Event { double at; std::string what; };
++    static std::vector<Event> events;
++    static long read_to = 0;
++    double t = std::chrono::duration<double>(Clock::now() - t0).count();
++    auto parse = [&](const char* q, double base) {
++        while (*q) {
++            while (*q && std::isspace((unsigned char)*q)) ++q;
++            if (!*q) break;
++            char* e;
++            double at = std::strtod(q, &e);
++            if (e == q || *e != ':') { rt_log("video: WIIKIT_VPAD: not read from \"%s\"", q); return; }
++            for (q = e + 1; *q && !std::isspace((unsigned char)*q);) {
++                const char* end = q + std::strcspn(q, ", \r\n\t");
++                events.push_back({base + at, std::string(q, end)});
++                q = *end == ',' ? end + 1 : end;
++            }
++        }
++    };
++    if (!joy) {
++        SDL_VirtualJoystickDesc d;
++        SDL_INIT_INTERFACE(&d);
++        d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
++        d.naxes = SDL_GAMEPAD_AXIS_COUNT;
++        d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
++        d.name = "wiikit virtual pad";
++        SDL_JoystickID id = SDL_AttachVirtualJoystick(&d);
++        joy = id ? SDL_OpenJoystick(id) : nullptr;
++        if (!joy) { rt_log("video: the virtual pad: %s", SDL_GetError()); script = nullptr; return; }
++        SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_JOYSTICK_AXIS_MIN);
++        SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, SDL_JOYSTICK_AXIS_MIN);
++        if (*script != '@') parse(script, 0);
++    }
++    if (*script == '@') {
++        if (FILE* f = std::fopen(script + 1, "rb")) {
++            std::string more;
++            std::fseek(f, read_to, SEEK_SET);
++            char buf[4096];
++            for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) more.append(buf, n);
++            std::fclose(f);
++            more.resize(more.rfind('\n') + 1);               // whole lines only (npos + 1: none)
++            read_to += (long)more.size();
++            parse(more.c_str(), t);
++        }
++    }
++    for (size_t i = 0; i < events.size();) {
++        if (t < events[i].at) { ++i; continue; }
++        std::string what = events[i].what;
++        events.erase(events.begin() + (long)i);
++        size_t eq = what.find('=');
++        std::string name = what.substr(0, eq);
++        float v = eq == std::string::npos ? 1.0f : std::strtof(what.c_str() + eq + 1, nullptr);
++        SDL_GamepadAxis ax = SDL_GetGamepadAxisFromString(name.c_str());
++        SDL_GamepadButton b = SDL_GetGamepadButtonFromString(name.c_str());
++        if (ax == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || ax == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) v = v * 2 - 1;   // at rest: the minimum
++        if (ax != SDL_GAMEPAD_AXIS_INVALID) SDL_SetJoystickVirtualAxis(joy, ax, (Sint16)(v * 32767));
++        else if (b != SDL_GAMEPAD_BUTTON_INVALID) SDL_SetJoystickVirtualButton(joy, b, v != 0);
++        else rt_log("video: WIIKIT_VPAD: no axis or button \"%s\"", name.c_str());
++    }
++}
++
++bool pad_button(SDL_Gamepad* g, int b) {
++    if (b == kPadLT) return axis(g, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 0.35f;
++    if (b == kPadRT) return axis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.35f;
++    return SDL_GetGamepadButton(g, (SDL_GamepadButton)b);
++}
++
+ void update_pad() {
++    update_virtual_pad();
+     const bool* ks = SDL_GetKeyboardState(nullptr);
+     PadState p;
+     bool alt = SDL_GetModState() & SDL_KMOD_ALT;           // Alt+Enter is fullscreen, nothing else
+     float mx = 0, my = 0;
+     SDL_MouseButtonFlags mb = SDL_GetMouseState(&mx, &my);
++    static const bool no_mouse = std::getenv("WIIKIT_VPAD") != nullptr;   // a test run: the mouse is someone else's
++    if (no_mouse) { mb = 0; mx = my = -1; }
+     // the mouse's speed, in window heights a second over the last 40 ms or so;
+     // a drag counts from kDragSpeed, and lasts kDragHold after it slows
+     // down, so that a quick flick still gives the game a few samples
+@@ -1377,11 +1546,18 @@ void update_pad() {
+     }
+     bool dragging = Clock::now() < drag_until;
+     uint32_t cl = 0;                                          // the Classic's buttons and stick directions from keys
++    // the first pad as the Remote and the Nunchuk
++    SDL_Gamepad* nun = wpad_nunchuk() && input_mode() != INPUT_MODE_KEYBOARD ? chan_pad[0] : nullptr;
++    const bool keys = !(nun && input_mode() == INPUT_MODE_PAD);
++    bool nun_pressed = false;
+     for (const Binding& k : bindings) {
+-        bool down = k.mouse ? (mb & k.mouse) != 0 && (!k.drag || dragging)
++        bool down = k.pad >= 0 ? nun && pad_button(nun, k.pad)
++                  : !keys && !k.classic ? false
++                  : k.mouse ? (mb & k.mouse) != 0 && (!k.drag || dragging)
+                             : ks[k.key] && !(alt && (k.key == SDL_SCANCODE_RETURN || k.key == SDL_SCANCODE_KP_ENTER));
+         if (!down) continue;
+         if (k.classic) { cl |= k.bits; continue; }
++        nun_pressed |= k.pad >= 0;
+         p.buttons |= k.bits;
+         if (k.shake) p.shake = true;
+         if (k.bits & kRaisePlus) p.tilt = 1;
+@@ -1396,9 +1572,17 @@ void update_pad() {
+         if (p.buttons & kWalk) { p.sx *= 0.5f; p.sy *= 0.5f; }
+     }
+     p.buttons &= ~(kRaisePlus | kRaiseMinus | kWalk | (kStick * 0xF));
++    float rx = 0, ry = 0;
++    if (nun) {                                               // of the keys and the pad's stick, the one deflected more
++        float x, y;
++        stick(nun, SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, x, y, nun_dead_zone);
++        if (std::hypot(x, y) > std::hypot(p.sx, p.sy)) { p.sx = x; p.sy = y; }
++        nun_pressed |= x != 0 || y != 0;
++        stick(nun, SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, rx, ry, nun_dead_zone);
++    }
+     int ww = 0, wh = 0;
+     SDL_GetWindowSize(win, &ww, &wh);                        // mouse coordinates are in window units
+-    if (ww > 0 && wh > 0 && (SDL_GetWindowFlags(win) & SDL_WINDOW_MOUSE_FOCUS)) {
++    if (ww > 0 && wh > 0 && !no_mouse && (SDL_GetWindowFlags(win) & SDL_WINDOW_MOUSE_FOCUS)) {
+         // -1..1 spans the picture as present() shows it, so that the game's
+         // cursor lands under the mouse
+         Rect r = picture_rect((float)ww, (float)wh);
+@@ -1406,6 +1590,37 @@ void update_pad() {
+         p.y = (my - r.y) / r.h * 2 - 1;
+         p.pointer = p.x >= -1 && p.x <= 1 && p.y >= -1 && p.y <= 1;
+     }
++    // The pointer from the pad: its right stick moves it, from where the mouse
++    // left it; it stays in the picture, the pad's until the mouse moves. With
++    // the mouse elsewhere any input of the pad brings it (a Remote in the
++    // hand points at the screen).
++    static bool pad_pointer = false;                         // the pad has the pointer
++    {
++        bool& ours = pad_pointer;
++        static float x = 0, y = 0, mx0 = mx, my0 = my;
++        static Clock::time_point last = Clock::now();
++        auto now = Clock::now();
++        float dt = std::min(0.1f, std::chrono::duration<float>(now - last).count());
++        last = now;
++        bool center = nun && SDL_GetGamepadButton(nun, SDL_GAMEPAD_BUTTON_RIGHT_STICK);
++        bool moved = std::hypot(mx - mx0, my - my0) > 3;
++        if (!nun || (moved && p.pointer)) ours = false;
++        if (moved || !ours) { mx0 = mx; my0 = my; }
++        if (nun && !ours && (rx || ry || center || (nun_pressed && !p.pointer))) {
++            ours = true;
++            if (p.pointer) { x = p.x; y = p.y; }
++        }
++        if (ours) {
++            // squared: fine near the centre, fast at the edge; the same speed
++            // on the screen along both axes
++            float m = std::hypot(rx, ry) * 2.0f * pointer_speed * dt;
++            float shape = wh > 0 ? picture_rect((float)ww, (float)wh).w / picture_rect((float)ww, (float)wh).h : 1.0f;
++            x = std::clamp(x + rx * m, -1.0f, 1.0f);
++            y = std::clamp(y - ry * m * shape, -1.0f, 1.0f);
++            if (center) x = y = 0;
++            p.x = x; p.y = y; p.pointer = true;
++        }
++    }
+     // over the picture the game draws its own cursor, as on the Wii
+     static bool hidden = false;
+     if (p.pointer != hidden) {
+@@ -1413,8 +1628,9 @@ void update_pad() {
+         if (hidden) SDL_HideCursor(); else SDL_ShowCursor();
+     }
+     // WIIKIT_PAD="45:A 50.5:@0.2,-0.1 51:A": at each time (seconds from
+-    // start) press buttons for 150 ms (A B 1 2 + - H U D L R, X = shake), or
+-    // move the pointer, which stays: reproducible runs for debugging
++    // start) press buttons for 150 ms (A B C Z 1 2 + - H U D L R, X = shake), or
++    // move the pointer (@x,y) or the Nunchuk's stick (%x,y, y up), which stay:
++    // reproducible runs for debugging
+     static const char* script = std::getenv("WIIKIT_PAD");
+     uint32_t scripted = 0;
+     static const Clock::time_point t0 = Clock::now();
+@@ -1431,11 +1647,15 @@ void update_pad() {
+                 float x = std::strtof(q + 1, &e), y = std::strtof(e + 1, &e);
+                 if (t >= at) { sx = x; sy = y; spointer = true; }
+                 q = e;
++            } else if (*q == '%') {
++                float x = std::strtof(q + 1, &e), y = std::strtof(e + 1, &e);
++                if (t >= at) { p.sx = x; p.sy = y; }
++                q = e;
+             } else {
+                 for (; *q && *q != ' '; ++q) {
+-                    static const char names[] = "AB12+-HUDLR";
++                    static const char names[] = "AB12+-HUDLRCZ";
+                     static const uint32_t bits[] = {0x0800, 0x0400, 0x0200, 0x0100, 0x0010, 0x1000,
+-                                                    0x8000, 0x0008, 0x0004, 0x0001, 0x0002};
++                                                    0x8000, 0x0008, 0x0004, 0x0001, 0x0002, 0x4000, 0x2000};
+                     const char* n = std::strchr(names, *q);
+                     if (n && t >= at && t < at + 0.15) scripted |= bits[n - names];
+                     if (*q == 'X' && t >= at && t < at + 0.15) p.shake = true;
+@@ -1443,7 +1663,7 @@ void update_pad() {
+             }
+             while (*q == ' ') ++q;
+         }
+-        if (spointer && !p.pointer) { p.x = sx; p.y = sy; p.pointer = true; }
++        if (spointer && !pad_pointer) { p.x = sx; p.y = sy; p.pointer = true; }
+     }
+     p.buttons |= scripted;
+     // the Classic Controllers: channel 1 the keys, the mouse's buttons and
+@@ -1698,6 +1918,7 @@ void video_retrace() {
+ 
+ // ---- the window --------------------------------------------------------------------------------
+ void video_run(const char* title) {
++    if (std::getenv("WIIKIT_VPAD")) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) rt_die("video: SDL_Init: %s", SDL_GetError());
+     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
+     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 5);
+diff --git a/runtime/wpad.cpp b/runtime/wpad.cpp
+index 7e95621..14c694c 100644
+--- a/runtime/wpad.cpp
++++ b/runtime/wpad.cpp
+@@ -12,6 +12,11 @@
+ // the next. acc_speed, the change of acceleration between samples, is what
+ // games compare with a threshold (Victorious: 0.4, over two frames).
+ //
++// KPADRead gives one sample a call, or, for a game that counts on the
++// console's 200 a second (wpad_set_sample_rate: one that compares samples a
++// number of them apart), those since its last call, newest first. A shake is
++// then a hand's: 2.5 g along x at 5 Hz, for 0.15 s at least.
++//
+ // A game that plays with the Nunchuk (wpad_set_nunchuk) finds one on channel
+ // 0's Remote: its stick and C and Z from video.cpp's PadState, held still
+ // (gravity along -y), in KPAD's ex_status.fs and in WPAD's own samples as a
+@@ -52,6 +57,7 @@ uint32_t kpad_status_size = 0xF0;                   // the SDK's KPADStatus: 0xF
+ bool classic_game = false;
+ bool nunchuk_game = false;                          // a Nunchuk on channel 0's Remote
+ WpadClassicFilter classic_filter = nullptr;
++int sample_rate = 0;                                // samples a second; 0: one at each KPADRead
+ bool motor_enabled = true;                          // SYSCONF's BT.MOT: rumble on, as a console ships
+ 
+ void ret(PPCContext& c, uint32_t v) { c.r[3] = v; }
+@@ -151,15 +157,47 @@ void hle_WPADProbe(PPCContext& c) {                  // (chan, u32* type)
+     ret(c, here ? 0 : (uint32_t)WPAD_ERR_NO_CONTROLLER);
+ }
+ 
+-struct Prev { uint32_t hold = 0, cl_hold = 0; float x = 0, y = 0; float acc[3] = {0, -1, 0}; bool swing = false; };
++struct Prev { uint32_t hold = 0, cl_hold = 0; float x = 0, y = 0; float acc[3] = {0, -1, 0}; bool swing = false;
++              uint64_t last = 0; int shaken = 0; };   // sampled at a rate: when last read, samples into a shake
+ Prev prev[4];
+ 
+-// KPADRead(chan, KPADStatus* samples, len): one sample, newest first.
++// The samples of a read due since the last one, at the game's rate: at least
++// one, at most the 16 KPAD keeps.
++uint32_t samples_due(Prev& pv, uint32_t len) {
++    constexpr uint64_t kTb = 243000000 / 4;
++    uint64_t step = kTb / sample_rate, now = os_tb_now(), n = (now - pv.last) / step;
++    uint32_t most = std::min(len, 16u);
++    if (n < 1 || n > most) { pv.last = now; return n < 1 ? 1 : most; }
++    pv.last += n * step;
++    return (uint32_t)n;
++}
++// The acceleration along x at the next sample of a shake; 0 outside one.
++float shake_sample(Prev& pv, bool held) {
++    if (!held && (pv.shaken == 0 || pv.shaken >= sample_rate * 15 / 100)) { pv.shaken = 0; return 0; }
++    return 2.5f * std::sin(6.2831853f * 5.0f * (float)++pv.shaken / (float)sample_rate);
++}
++
++// KPADRead(chan, KPADStatus* samples, len): the samples, newest first.
+ // KPADReadEx(chan, samples, len, s32* err) is the same with an error out.
++void write_sample(uint32_t chan, uint32_t s);
+ void hle_KPADRead(PPCContext& c) {
+     deliver(c);
+     uint32_t chan = c.r[3], s = c.r[4], len = c.r[5];
+     if (!present(chan) || !s || !len) { ret(c, 0); return; }
++    uint32_t n = sample_rate ? samples_due(prev[chan], len) : 1;
++    uint32_t trig = 0, release = 0;
++    for (uint32_t i = n; i-- > 0;) {                  // the oldest first, each on the one before
++        uint32_t a = s + i * kpad_status_size;
++        write_sample(chan, a);
++        trig |= ld32(a + 0x04);
++        release |= ld32(a + 0x08);
++    }
++    st32(s + 0x04, trig);                             // games read the presses from the newest
++    st32(s + 0x08, release);
++    ret(c, n);
++}
++
++void write_sample(uint32_t chan, uint32_t s) {
+     Prev& pv = prev[chan];
+     // the Remote: the host's on channel 0; one that holds a Classic
+     // Controller points nowhere and has no button pressed
+@@ -171,7 +209,8 @@ void hle_KPADRead(PPCContext& c) {
+     pv.hold = p.buttons;
+     float acc[3] = {0, -1, 0};                        // gravity, the Remote level
+     if (p.tilt) { acc[1] = 0; acc[2] = (float)p.tilt; p.pointer = false; }   // raised: along its length
+-    if (p.shake) acc[0] = (pv.swing = !pv.swing) ? 2.0f : -2.0f;
++    if (sample_rate) acc[0] = shake_sample(pv, p.shake);
++    else if (p.shake) acc[0] = (pv.swing = !pv.swing) ? 2.0f : -2.0f;
+     float d2 = 0, a2 = 0;
+     for (int i = 0; i < 3; ++i) {
+         stf(s + 0x0C + 4 * i, acc[i]);                // acc
+@@ -217,7 +256,6 @@ void hle_KPADRead(PPCContext& c) {
+         stf(s + 0x7C, k.lt);                          // ltrigger, rtrigger
+         stf(s + 0x80, k.rt);
+     }
+-    ret(c, 1);
+ }
+ 
+ void hle_KPADReadEx(PPCContext& c) {
+@@ -367,8 +405,10 @@ void hle_kpad_wpad_status(PPCContext& c) {
+ }  // namespace
+ 
+ void wpad_set_kpad_status_size(uint32_t size) { kpad_status_size = size; }
++void wpad_set_sample_rate(int hz) { sample_rate = hz; }
+ void wpad_set_classic(bool on) { classic_game = on; }
+ void wpad_set_nunchuk(bool on) { nunchuk_game = on; }
++bool wpad_nunchuk() { return nunchuk_game; }
+ void wpad_set_classic_filter(WpadClassicFilter f) { classic_filter = f; }
+ void wpad_filter_classic(int chan, ClassicState& s) { if (classic_filter) classic_filter(chan, s); }
+ 

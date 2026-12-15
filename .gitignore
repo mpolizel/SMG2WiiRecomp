@@ -1,0 +1,11 @@
+/build/
+/game/
+*.rvz
+*.iso
+*.wbfs
+*.wia
+*.dol
+__pycache__/
+*.log
+*.err
+/dist/
