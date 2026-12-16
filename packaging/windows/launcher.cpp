@@ -64,14 +64,24 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     std::wstring disc, options;
-    bool only = false;
+    bool only = false, prepare = false;
     for (int i = 1; i < argc; ++i) {
         if (i == 1 && argv[i][0] != L'-') {
             wchar_t full[32768];
             GetFullPathNameW(argv[i], 32768, full, nullptr);
             disc = full;
         } else if (!std::wcscmp(argv[i], L"--setup-only")) only = true;
+        else if (!std::wcscmp(argv[i], L"--prepare")) only = prepare = true;
+        else if (!std::wcsncmp(argv[i], L"--game=", 7)) disc = argv[i] + 7;
         else options += L" " + quote(argv[i]);
+    }
+
+    if (prepare) {                                           // for a launcher: no window, progress lines on its pipe
+        std::wstring cmd = quote(data + L"\\python\\python.exe") + L" -I -u " + quote(data + L"\\setup.py") + L" --prepare";
+        if (!disc.empty()) cmd += L" " + quote(disc);
+        HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (out) SetHandleInformation(out, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        return run(cmd, data, out, CREATE_NO_WINDOW);
     }
 
     const std::string version = read_small(root + L"\\VERSION");
@@ -104,15 +114,21 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (only) return 0;
 
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
-    HANDLE log = CreateFileW((game + L"\\log.txt").c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, 0, nullptr);
+    HANDLE log = CreateFileW((game + L"\\game.log").c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, 0, nullptr);
     if (log == INVALID_HANDLE_VALUE) {
         MessageBoxW(nullptr, L"Cannot write to the game folder. Is the game already open, or the folder read-only?", TITLE, MB_ICONERROR);
         return 1;
     }
-    int code = run(quote(game + L"\\wiiboot.exe") + L" extract --symbols symbols.tsv --nand nand" + options,
-                   game, log, CREATE_NO_WINDOW);
+    wchar_t mode[32] = L"";
+    GetEnvironmentVariableW(L"RECOMPLAUNCHER_MODE", mode, 32);       // the RecompLauncher's couch mode fills the screen
+    if (!std::wcscmp(mode, L"bigpicture")) options += L" --fullscreen";
+    SetEnvironmentVariableW(L"WIIKIT_LAUNCHER", L"1");               // the menu's Restart: exit code 75, and the game starts again here
+    int code;
+    do code = run(quote(game + L"\\wiiboot.exe") + L" extract --symbols symbols.tsv --nand nand" + options,
+                  game, log, CREATE_NO_WINDOW);
+    while (code == 75);
     CloseHandle(log);
     if (code)
-        MessageBoxW(nullptr, L"The game stopped with an error. The details are in game\\log.txt.", TITLE, MB_ICONERROR);
+        MessageBoxW(nullptr, L"The game stopped with an error. The details are in game\\game.log.", TITLE, MB_ICONERROR);
     return code;
 }

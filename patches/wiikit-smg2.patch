@@ -1,3 +1,54 @@
+diff --git a/runtime/audio.cpp b/runtime/audio.cpp
+index 4050960..314ad2a 100644
+--- a/runtime/audio.cpp
++++ b/runtime/audio.cpp
+@@ -18,6 +18,7 @@
+ #include "rt.h"
+ #include <SDL3/SDL.h>
+ #include <algorithm>
++#include <atomic>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -70,6 +71,24 @@ void audio_init(bool enabled) {
+     rt_log("audio: %s", SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(stream)));
+ }
+ 
++float volume = 1;
++void audio_volume(float v) { volume = v; if (stream) SDL_SetAudioStreamGain(stream, v * v); }   // squared: even to the ear
++
++// A stopped game leaves the AI playing the same blocks over and over, a buzz:
++// held, they are silence.
++std::atomic<bool> held{false};
++void audio_hold(bool on) { held = on; }
++void audio_blip() {
++    if (!stream || !held || SDL_GetAudioStreamQueued(stream) > (int)(stream_rate * 4 / 10)) return;
++    std::vector<int16_t> b(2 * (size_t)(stream_rate * 3 / 20));       // 150 ms
++    for (size_t i = 0; i < b.size() / 2; ++i) {
++        double t = (double)i / stream_rate, a = std::min(1.0, t / 0.005) * std::exp(-t * 25) * std::min(1.0, (0.15 - t) / 0.01);
++        b[2 * i] = b[2 * i + 1] = (int16_t)(9000 * a * std::sin(6.283185307 * 880 * t));
++    }
++    SDL_PutAudioStreamData(stream, b.data(), (int)(b.size() * 2));
++    SDL_ResumeAudioStreamDevice(stream);
++}
++
+ void audio_play(const uint8_t* be_rl, uint32_t frames, uint32_t rate) {
+     if (!frames || (!stream && !dump)) return;
+     static std::vector<int16_t> lr;
+@@ -79,6 +98,13 @@ void audio_play(const uint8_t* be_rl, uint32_t frames, uint32_t rate) {
+         lr[2 * i + 1] = (int16_t)(p[0] << 8 | p[1]);  // right
+         lr[2 * i] = (int16_t)(p[2] << 8 | p[3]);      // left
+     }
++    static float fade = 1;                           // 20 ms from one to the other
++    const float step = (held ? -1.0f : 1.0f) / (0.02f * (float)rate);
++    if (held || fade < 1)
++        for (uint32_t i = 0; i < frames; ++i) {
++            fade = std::clamp(fade + step, 0.0f, 1.0f);
++            for (int k = 0; k < 2; ++k) lr[2 * i + k] = (int16_t)((float)lr[2 * i + k] * fade);
++        }
+     if (dump) {
+         if (!dump_rate) dump_rate = rate;
+         std::fwrite(lr.data(), 2, lr.size(), dump);  // little-endian hosts
 diff --git a/runtime/disc.cpp b/runtime/disc.cpp
 index 356b1e4..432a650 100644
 --- a/runtime/disc.cpp
@@ -17,6 +68,18 @@ index 356b1e4..432a650 100644
          }
          if (!f) continue;
          _fseeki64(f, (int64_t)(a - it->off), SEEK_SET);
+diff --git a/runtime/gl.h b/runtime/gl.h
+index 3d2da4e..5296218 100644
+--- a/runtime/gl.h
++++ b/runtime/gl.h
+@@ -6,6 +6,7 @@
+ #define WIIKIT_GL_FUNCS(X)                                                                          \
+     X(PFNGLGETERRORPROC, glGetError)                                                                \
+     X(PFNGLGETSTRINGPROC, glGetString)                                                              \
++    X(PFNGLGETINTEGERVPROC, glGetIntegerv)                                                          \
+     X(PFNGLENABLEPROC, glEnable)                                                                    \
+     X(PFNGLDISABLEPROC, glDisable)                                                                  \
+     X(PFNGLVIEWPORTPROC, glViewport)                                                                \
 diff --git a/runtime/gx.cpp b/runtime/gx.cpp
 index f3b4379..17a375c 100644
 --- a/runtime/gx.cpp
@@ -69,6 +132,221 @@ index e2519e6..a3bf05d 100644
      B(0x42, bp[0x42] & 0x100);
      if (bp[0xF1] >> 21 & 7) { B(0xF1, bp[0xF1] & 0xF00000); B(0xE8, bp[0xE8] & 0x400); }   // fog
      else B(0xF1, 0);
+diff --git a/runtime/hdr.cpp b/runtime/hdr.cpp
+new file mode 100644
+index 0000000..ff09043
+--- /dev/null
++++ b/runtime/hdr.cpp
+@@ -0,0 +1,188 @@
++// wiikit runtime — the HDR output (hdr.h).
++#include "hdr.h"
++#include "rt.h"
++#ifdef _WIN32
++#include <SDL3/SDL.h>
++#include <cstring>
++#include <cwchar>
++#include <vector>
++#include <initguid.h>
++#include <windows.h>
++#include <d3d11.h>
++#include <dxgi1_6.h>
++
++namespace {
++HWND parent = nullptr, child = nullptr;
++ID3D11Device* dev = nullptr;
++ID3D11DeviceContext* ctx = nullptr;
++IDXGISwapChain3* chain = nullptr;
++ID3D11Texture2D* shared = nullptr;
++HANDLE interop = nullptr, object = nullptr;
++GLuint tex = 0;
++int tw = 0, th = 0;
++bool shown = false, failed = false;
++
++typedef HANDLE(WINAPI* OpenDevice)(void*);
++typedef HANDLE(WINAPI* Register)(HANDLE, void*, GLuint, GLenum, GLenum);
++typedef BOOL(WINAPI* Unregister)(HANDLE, HANDLE);
++typedef BOOL(WINAPI* Lock)(HANDLE, GLint, HANDLE*);
++OpenDevice open_device;
++Register register_object;
++Unregister unregister_object;
++Lock lock_objects, unlock_objects;
++
++template <class T> void drop(T*& p) { if (p) p->Release(); p = nullptr; }
++bool fail(const char* what, HRESULT hr) {
++    rt_log("hdr: %s: %08X", what, (unsigned)hr);
++    failed = true;
++    hdr_hide();
++    return false;
++}
++void drop_textures() {
++    if (object) unregister_object(interop, object);
++    object = nullptr;
++    if (tex) glDeleteTextures(1, &tex);
++    tex = 0;
++    drop(shared);
++}
++bool resize(int w, int h) {
++    drop_textures();
++    HRESULT hr;
++    if (!chain) {
++        IDXGIDevice* d = nullptr;
++        IDXGIAdapter* a = nullptr;
++        IDXGIFactory2* f = nullptr;
++        IDXGISwapChain1* c1 = nullptr;
++        DXGI_SWAP_CHAIN_DESC1 sd = {};
++        sd.Width = (UINT)w; sd.Height = (UINT)h;
++        sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
++        sd.SampleDesc.Count = 1;
++        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
++        sd.BufferCount = 3;
++        sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;       // the newest frame is shown at the next refresh
++        sd.Scaling = DXGI_SCALING_STRETCH;
++        hr = dev->QueryInterface(IID_IDXGIDevice, (void**)&d);
++        if (SUCCEEDED(hr)) hr = d->GetAdapter(&a);
++        if (SUCCEEDED(hr)) hr = a->GetParent(IID_IDXGIFactory2, (void**)&f);
++        if (SUCCEEDED(hr)) hr = f->CreateSwapChainForHwnd(dev, child, &sd, nullptr, nullptr, &c1);
++        if (SUCCEEDED(hr)) hr = c1->QueryInterface(IID_IDXGISwapChain3, (void**)&chain);
++        if (f) f->MakeWindowAssociation(child, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
++        drop(c1); drop(f); drop(a); drop(d);
++        if (FAILED(hr)) return fail("no swap chain", hr);
++        hr = chain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
++        if (FAILED(hr)) return fail("no scRGB", hr);
++    } else if (FAILED(hr = chain->ResizeBuffers(0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN, 0))) return fail("the swap chain's size", hr);
++    D3D11_TEXTURE2D_DESC td = {};
++    td.Width = (UINT)w; td.Height = (UINT)h;
++    td.MipLevels = td.ArraySize = 1;
++    td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
++    td.SampleDesc.Count = 1;
++    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
++    if (FAILED(hr = dev->CreateTexture2D(&td, nullptr, &shared))) return fail("no texture", hr);
++    glCreateTextures(GL_TEXTURE_2D, 1, &tex);
++    object = register_object(interop, shared, tex, GL_TEXTURE_2D, 0x0002 /* WGL_ACCESS_WRITE_DISCARD_NV */);
++    if (!object) return fail("OpenGL does not take the texture", HRESULT_FROM_WIN32(GetLastError()));
++    SetWindowPos(child, HWND_TOP, 0, 0, w, h, SWP_NOACTIVATE);
++    tw = w; th = h;
++    return true;
++}
++}  // namespace
++
++HdrDisplay hdr_display(void* hwnd, bool fresh) {
++    static IDXGIFactory1* f = nullptr;
++    static HMONITOR last = nullptr;
++    static HdrDisplay r;
++    HMONITOR mon = MonitorFromWindow((HWND)hwnd, MONITOR_DEFAULTTONEAREST);
++    if (!fresh && f && mon == last && f->IsCurrent()) return r;
++    drop(f);
++    last = mon;
++    r = {};
++    HMODULE m = LoadLibraryW(L"dxgi.dll");
++    auto create = m ? (HRESULT(WINAPI*)(REFIID, void**))(void*)GetProcAddress(m, "CreateDXGIFactory1") : nullptr;
++    if (!create || FAILED(create(IID_IDXGIFactory1, (void**)&f))) return r;
++    IDXGIAdapter1* a = nullptr;
++    wchar_t device[32] = {};
++    for (UINT i = 0; f->EnumAdapters1(i, &a) == S_OK; ++i) {
++        IDXGIOutput* o = nullptr;
++        for (UINT j = 0; a->EnumOutputs(j, &o) == S_OK; ++j) {
++            IDXGIOutput6* o6 = nullptr;
++            DXGI_OUTPUT_DESC1 d;
++            if (SUCCEEDED(o->QueryInterface(IID_IDXGIOutput6, (void**)&o6)) && SUCCEEDED(o6->GetDesc1(&d)) && d.Monitor == mon) {
++                r.on = d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
++                r.peak = d.MaxLuminance;
++                std::memcpy(device, d.DeviceName, sizeof device);
++            }
++            drop(o6); drop(o);
++        }
++        drop(a);
++    }
++    UINT32 np = 0, nm = 0;                                  // where Windows puts SDR white
++    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) == ERROR_SUCCESS) {
++        std::vector<DISPLAYCONFIG_PATH_INFO> p(np);
++        std::vector<DISPLAYCONFIG_MODE_INFO> md(nm);
++        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, p.data(), &nm, md.data(), nullptr) == ERROR_SUCCESS)
++            for (UINT32 i = 0; i < np; ++i) {
++                DISPLAYCONFIG_SOURCE_DEVICE_NAME n = {};
++                n.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof n, p[i].sourceInfo.adapterId, p[i].sourceInfo.id};
++                if (DisplayConfigGetDeviceInfo(&n.header) != ERROR_SUCCESS || std::wcscmp(n.viewGdiDeviceName, device) != 0) continue;
++                struct { DISPLAYCONFIG_DEVICE_INFO_HEADER header; ULONG level; } w = {};
++                w.header = {(DISPLAYCONFIG_DEVICE_INFO_TYPE)11 /* SDR_WHITE_LEVEL */, sizeof w, p[i].targetInfo.adapterId, p[i].targetInfo.id};
++                if (DisplayConfigGetDeviceInfo(&w.header) == ERROR_SUCCESS) r.white = (float)w.level * 80 / 1000;
++            }
++    }
++    return r;
++}
++
++bool hdr_open(void* hwnd) {
++    if (child) return !failed;
++    if (failed) return false;
++    parent = (HWND)hwnd;
++    open_device = (OpenDevice)SDL_GL_GetProcAddress("wglDXOpenDeviceNV");
++    register_object = (Register)SDL_GL_GetProcAddress("wglDXRegisterObjectNV");
++    unregister_object = (Unregister)SDL_GL_GetProcAddress("wglDXUnregisterObjectNV");
++    lock_objects = (Lock)SDL_GL_GetProcAddress("wglDXLockObjectsNV");
++    unlock_objects = (Lock)SDL_GL_GetProcAddress("wglDXUnlockObjectsNV");
++    if (!open_device || !register_object || !unregister_object || !lock_objects || !unlock_objects) return fail("no WGL_NV_DX_interop2", E_NOINTERFACE);
++    HMODULE m = LoadLibraryW(L"d3d11.dll");
++    auto create = m ? (PFN_D3D11_CREATE_DEVICE)(void*)GetProcAddress(m, "D3D11CreateDevice") : nullptr;
++    if (!create) return fail("no d3d11.dll", E_NOINTERFACE);
++    HRESULT hr = create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
++    if (FAILED(hr)) return fail("no Direct3D 11 device", hr);
++    interop = open_device(dev);
++    if (!interop) return fail("OpenGL and Direct3D do not share", HRESULT_FROM_WIN32(GetLastError()));
++    // disabled: the mouse goes through to the game's window
++    child = CreateWindowExW(WS_EX_NOPARENTNOTIFY, L"STATIC", L"", WS_CHILD | WS_DISABLED, 0, 0, 16, 16, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
++    if (!child) return fail("no window", HRESULT_FROM_WIN32(GetLastError()));
++    return true;
++}
++
++GLuint hdr_begin(int w, int h) {
++    if (failed || !child || ((w != tw || h != th || !object) && !resize(w, h))) return 0;
++    if (!lock_objects(interop, 1, &object)) { fail("the texture is not given", HRESULT_FROM_WIN32(GetLastError())); return 0; }
++    return tex;
++}
++
++void hdr_end() {
++    unlock_objects(interop, 1, &object);
++    ID3D11Texture2D* back = nullptr;
++    HRESULT hr = chain->GetBuffer(0, IID_ID3D11Texture2D, (void**)&back);
++    if (SUCCEEDED(hr)) {
++        ctx->CopyResource(back, shared);
++        drop(back);
++        hr = chain->Present(0, 0);
++    }
++    if (FAILED(hr)) { fail("not presented", hr); return; }
++    if (!shown) { ShowWindow(child, SW_SHOWNA); shown = true; }
++}
++
++void hdr_hide() {
++    if (shown && child) ShowWindow(child, SW_HIDE);
++    shown = false;
++}
++#else
++HdrDisplay hdr_display(void*, bool) { return {}; }
++bool hdr_open(void*) { return false; }
++GLuint hdr_begin(int, int) { return 0; }
++void hdr_end() {}
++void hdr_hide() {}
++#endif
+diff --git a/runtime/hdr.h b/runtime/hdr.h
+new file mode 100644
+index 0000000..e50646c
+--- /dev/null
++++ b/runtime/hdr.h
+@@ -0,0 +1,15 @@
++// wiikit runtime — the picture in HDR. OpenGL has no HDR window on Windows:
++// the last pass draws into a half-float texture that Direct3D 11 shares
++// (WGL_NV_DX_interop2), and a DXGI swap chain in scRGB (linear, 1.0 = 80
++// nits) shows it, in a child window over the OpenGL one. Elsewhere, or
++// without the extension, hdr_open says no and the picture stays SDR.
++#pragma once
++#include "gl.h"
++
++struct HdrDisplay { bool on = false; float peak = 0, white = 0; };   // nits: the brightest it shows, and where Windows puts SDR white
++HdrDisplay hdr_display(void* hwnd, bool fresh = true);   // the display the window is on; not fresh: cheap while nothing changed
++bool hdr_open(void* hwnd);                   // once the GL context is current; false: not possible here
++// A frame: the texture to draw into, w x h, its first row the top one (0: failed, HDR is off from now on); then shown.
++GLuint hdr_begin(int w, int h);
++void hdr_end();
++void hdr_hide();                             // the OpenGL window is seen again
 diff --git a/runtime/hw.cpp b/runtime/hw.cpp
 index fbd8e9f..64f8721 100644
 --- a/runtime/hw.cpp
@@ -615,6 +893,764 @@ index 0000000..c07fc1f
 +bool jaudio_is(uint32_t code, uint32_t bytes);       // the micro-code at this guest address is JAudio's
 +void jaudio_start(void (*send)(uint32_t mail, bool irq));
 +void jaudio_receive(uint32_t mail);
+diff --git a/runtime/menu.cpp b/runtime/menu.cpp
+new file mode 100644
+index 0000000..b07f7c0
+--- /dev/null
++++ b/runtime/menu.cpp
+@@ -0,0 +1,710 @@
++// wiikit runtime — the port's menu (menu.h): channels on a light screen, a bar
++// with the clock, lists of settings. All of it is drawn here, from rounded
++// boxes, and no picture or font is shipped.
++#include "menu.h"
++#include "gl.h"
++#include "rt.h"
++#include "settings.h"
++#include <SDL3/SDL.h>
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <ctime>
++#include <unordered_map>
++#ifdef _WIN32
++#include <windows.h>
++#endif
++
++namespace {
++// ---- drawing --------------------------------------------------------------------------------
++struct Color { float r, g, b, a; };
++constexpr Color rgb(uint32_t v, float a = 1) { return {(v >> 16 & 255) / 255.0f, (v >> 8 & 255) / 255.0f, (v & 255) / 255.0f, a}; }
++constexpr Color BLUE = rgb(0x34BEED), INK = rgb(0x5A5F66), SOFT = rgb(0x8C939B), WHITE = rgb(0xFFFFFF), LINE = rgb(0xC6CCD1);
++enum Shape { BOX, SHADOW, TEXT, TRIANGLE, PAPER, BAR, HAND, RING };
++
++const char* VS = R"(#version 450 core
++uniform vec4 u_rect;    // x, y, w, h in pixels, y down
++uniform vec4 u_view;    // the framebuffer's size, the margin, the shape
++out vec2 p;             // from the box's centre, in pixels
++void main() {
++    vec2 c = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.0 - 1.0;
++    p = c * (u_rect.zw * 0.5 + u_view.z);
++    vec2 s = (u_rect.xy + u_rect.zw * 0.5 + p) / u_view.xy * 2.0 - 1.0;
++    gl_Position = vec4(s.x, -s.y, 0.0, 1.0);
++}
++)";
++const char* FS = R"(#version 450 core
++layout(binding = 0) uniform sampler2D text;
++uniform vec4 u_rect, u_view;
++uniform vec4 u_par;     // corner radius, border, softness or angle, a pixel's scale
++uniform vec4 u_top, u_bottom, u_edge;
++in vec2 p;
++out vec4 o;
++float box(vec2 q, vec2 h, float r) { vec2 d = abs(q) - h + r; return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r; }
++float seg(vec2 q, vec2 a, vec2 b, float r) { vec2 d = b - a; return length(q - a - d * clamp(dot(q - a, d) / dot(d, d), 0.0, 1.0)) - r; }
++void main() {
++    vec2 h = u_rect.zw * 0.5;
++    int shape = int(u_view.w);
++    vec4 c = mix(u_top, u_bottom, clamp(p.y / u_rect.w + 0.5, 0.0, 1.0));
++    float s = u_par.w;
++    if (shape == 2) { c.a *= textureLod(text, p / u_rect.zw + 0.5, 0.0).r; o = c; return; }
++    if (shape == 1) { float d = box(p, h, u_par.x); c.a *= 1.0 - smoothstep(-u_par.z, u_par.z, d); o = c; return; }
++    if (shape == 4) {                                                   // the screen: fine lines across it
++        float l = fract((p.y + h.y) / (4.0 * s));
++        c.rgb -= 0.018 * smoothstep(0.35, 0.65, abs(l - 0.5) * 2.0);
++        o = c; return;
++    }
++    if (shape == 5) {                                                   // the bar: high at the sides, low in the middle
++        float x = abs(p.x) / (360.0 * s);
++        float y = p.y + h.y - mix(52.0, 4.0, smoothstep(0.75, 1.35, x)) * s;
++        c.a *= clamp(y + 0.5, 0.0, 1.0);
++        c = mix(u_edge, c, clamp(y - u_par.y, 0.0, 1.0) * 1.0 + 0.0);
++        c.a *= clamp(y + 0.5, 0.0, 1.0);
++        o = c; return;
++    }
++    float d;
++    if (shape == 3) {                                                   // a triangle pointing right, turned by the angle
++        float a = u_par.z; vec2 q = vec2(cos(a) * p.x + sin(a) * p.y, -sin(a) * p.x + cos(a) * p.y);
++        vec2 t = vec2(q.x, abs(q.y));
++        d = max(-q.x - h.x * 0.6, dot(t - vec2(h.x * 0.9, 0.0), normalize(vec2(h.y, h.x * 1.5)))) - u_par.x;
++    } else if (shape == 6) {                                            // the hand: a finger up, three folded, a thumb
++        vec2 q = p / (h.y * 2.0);
++        d = seg(q, vec2(-0.10, -0.38), vec2(-0.10, 0.10), 0.075);
++        d = min(d, seg(q, vec2(0.04, -0.06), vec2(0.04, 0.15), 0.07));
++        d = min(d, seg(q, vec2(0.165, -0.03), vec2(0.165, 0.15), 0.065));
++        d = min(d, seg(q, vec2(0.275, 0.02), vec2(0.27, 0.15), 0.055));
++        d = min(d, seg(q, vec2(-0.27, 0.06), vec2(-0.15, 0.22), 0.065));
++        d = min(d, box(q - vec2(0.06, 0.25), vec2(0.235, 0.17), 0.10));
++        d *= h.y * 2.0;
++    } else d = box(p, h, u_par.x);
++    float a = clamp(0.5 - d, 0.0, 1.0);
++    if (u_par.y > 0.0) {
++        float e = clamp(d + u_par.y + 0.5, 0.0, 1.0);
++        if (shape == 7) { o = vec4(u_edge.rgb, u_edge.a * a * e); return; }
++        c = mix(c, u_edge, e);
++    }
++    c.a *= a;
++    o = c;
++}
++)";
++
++GLuint prog = 0, no_vao = 0;
++GLint l_rect, l_view, l_par, l_top, l_bottom, l_edge;
++PFNGLPROGRAMUNIFORM4FPROC uniform4f = nullptr;
++PFNGLBLENDFUNCPROC blend_func = nullptr;
++float W = 1280, H = 720, K = 1;                    // the screen in units 720 high, and pixels a unit
++int pw = 0, ph = 0;
++
++void draw(Shape s, float x, float y, float w, float h, Color top, Color bottom, float radius = 0, float border = 0, Color edge = {}, float extra = 0) {
++    float margin = s == SHADOW ? extra * K + 1 : s == PAPER || s == TEXT ? 0.0f : 1.0f;
++    uniform4f(prog, l_rect, x * K, y * K, w * K, h * K);
++    uniform4f(prog, l_view, (float)pw, (float)ph, margin, (float)s);
++    uniform4f(prog, l_par, radius * K, border * K, s == TRIANGLE ? extra : extra * K, K);
++    uniform4f(prog, l_top, top.r, top.g, top.b, top.a);
++    uniform4f(prog, l_bottom, bottom.r, bottom.g, bottom.b, bottom.a);
++    uniform4f(prog, l_edge, edge.r, edge.g, edge.b, edge.a);
++    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++}
++void box(float x, float y, float w, float h, float r, Color c) { draw(BOX, x, y, w, h, c, c, r); }
++
++struct Label { GLuint tex = 0; int w = 0, h = 0; uint64_t used = 0; };
++std::unordered_map<std::string, Label> labels;
++uint64_t frame_no = 0;
++
++#ifdef _WIN32
++// gdi32, taken at run time: the port's link has no need of it
++struct Gdi {
++    decltype(&CreateFontW) font = nullptr;
++    decltype(&CreateCompatibleDC) dc = nullptr;
++    decltype(&CreateDIBSection) dib = nullptr;
++    decltype(&SelectObject) select = nullptr;
++    decltype(&DeleteObject) remove = nullptr;
++    decltype(&GetTextExtentPoint32W) extent = nullptr;
++    decltype(&TextOutW) text = nullptr;
++    decltype(&SetTextColor) color = nullptr;
++    decltype(&SetBkColor) back = nullptr;
++    decltype(&GdiFlush) flush = nullptr;
++    HDC hdc = nullptr;
++    bool load() {
++        if (hdc) return true;
++        HMODULE m = LoadLibraryW(L"gdi32.dll");
++        if (!m) return false;
++        auto get = [&](auto& f, const char* n) { f = reinterpret_cast<std::remove_reference_t<decltype(f)>>((void*)GetProcAddress(m, n)); return f != nullptr; };
++        if (!get(font, "CreateFontW") || !get(dc, "CreateCompatibleDC") || !get(dib, "CreateDIBSection") || !get(select, "SelectObject") ||
++            !get(remove, "DeleteObject") || !get(extent, "GetTextExtentPoint32W") || !get(text, "TextOutW") || !get(color, "SetTextColor") ||
++            !get(back, "SetBkColor") || !get(flush, "GdiFlush")) return false;
++        hdc = dc(nullptr);
++        return hdc != nullptr;
++    }
++} gdi;
++
++const Label& label(const std::string& s, float size) {
++    int px = std::max(6, (int)std::lround(size * K));
++    Label& l = labels[std::to_string(px) + ":" + s];
++    l.used = frame_no;
++    if (l.tex || s.empty()) return l;
++    std::wstring t((size_t)MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0), 0);
++    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), t.data(), (int)t.size());
++    HFONT f = gdi.font(-px, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
++    HGDIOBJ of = gdi.select(gdi.hdc, f);
++    SIZE z = {};
++    gdi.extent(gdi.hdc, t.c_str(), (int)t.size(), &z);
++    int w = std::max(1, (int)z.cx + 2), h = std::max(1, (int)z.cy);
++    BITMAPINFO bi = {};
++    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
++    bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h;
++    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
++    uint32_t* bits = nullptr;
++    HBITMAP bm = gdi.dib(gdi.hdc, &bi, DIB_RGB_COLORS, (void**)&bits, nullptr, 0);
++    if (bm) {
++        HGDIOBJ ob = gdi.select(gdi.hdc, bm);
++        std::memset(bits, 0, (size_t)w * h * 4);
++        gdi.color(gdi.hdc, RGB(255, 255, 255));
++        gdi.back(gdi.hdc, RGB(0, 0, 0));
++        gdi.text(gdi.hdc, 1, 0, t.c_str(), (int)t.size());
++        gdi.flush();
++        std::vector<uint8_t> a((size_t)w * h);
++        for (size_t i = 0; i < a.size(); ++i) a[i] = (uint8_t)(bits[i] >> 8);
++        glCreateTextures(GL_TEXTURE_2D, 1, &l.tex);
++        glTextureStorage2D(l.tex, 1, GL_R8, w, h);
++        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++        glTextureSubImage2D(l.tex, 0, 0, 0, w, h, GL_RED, GL_UNSIGNED_BYTE, a.data());
++        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++        glTextureParameteri(l.tex, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        glTextureParameteri(l.tex, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        glTextureParameteri(l.tex, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glTextureParameteri(l.tex, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        l.w = w; l.h = h;
++        gdi.select(gdi.hdc, ob);
++        gdi.remove(bm);
++    }
++    gdi.select(gdi.hdc, of);
++    gdi.remove(f);
++    return l;
++}
++bool fonts() { return gdi.load(); }
++#else
++const Label& label(const std::string&, float) { static Label none; return none; }
++bool fonts() { return false; }
++#endif
++
++float text_width(const std::string& s, float size) { return (float)label(s, size).w / K; }
++// align: 0 from x, 1 centred on it, 2 up to it; y is the middle of the line. max: shrunk to fit.
++void text(const std::string& s, float x, float y, float size, Color c, int align = 0, float max = 0) {
++    if (s.empty()) return;
++    if (max > 0) { float w = text_width(s, size); if (w > max) size *= max / w; }
++    const Label& l = label(s, size);
++    if (!l.tex) return;
++    float w = (float)l.w / K, h = (float)l.h / K;
++    x -= align == 1 ? w / 2 : align == 2 ? w : 0;
++    glBindTextureUnit(0, l.tex);
++    draw(TEXT, std::round(x * K) / K, std::round((y - h / 2) * K) / K, w, h, c, c);
++}
++
++bool begin(int w, int h) {
++    if (!prog) {
++        uniform4f = (PFNGLPROGRAMUNIFORM4FPROC)SDL_GL_GetProcAddress("glProgramUniform4f");
++        blend_func = (PFNGLBLENDFUNCPROC)SDL_GL_GetProcAddress("glBlendFunc");
++        GLuint v = glCreateShader(GL_VERTEX_SHADER), f = glCreateShader(GL_FRAGMENT_SHADER);
++        glShaderSource(v, 1, &VS, nullptr); glCompileShader(v);
++        glShaderSource(f, 1, &FS, nullptr); glCompileShader(f);
++        prog = glCreateProgram();
++        glAttachShader(prog, v); glAttachShader(prog, f);
++        glLinkProgram(prog);
++        GLint ok = 0;
++        glGetProgramiv(prog, GL_LINK_STATUS, &ok);
++        if (!ok) { char log[1024] = {}; glGetProgramInfoLog(prog, sizeof log, nullptr, log); rt_die("menu: %s", log); }
++        glDeleteShader(v); glDeleteShader(f);
++        l_rect = glGetUniformLocation(prog, "u_rect"); l_view = glGetUniformLocation(prog, "u_view");
++        l_par = glGetUniformLocation(prog, "u_par"); l_top = glGetUniformLocation(prog, "u_top");
++        l_bottom = glGetUniformLocation(prog, "u_bottom"); l_edge = glGetUniformLocation(prog, "u_edge");
++        glCreateVertexArrays(1, &no_vao);
++    }
++    if (w <= 0 || h <= 0) return false;
++    pw = w; ph = h;
++    K = std::min((float)h / 720, (float)w / 1080);
++    W = (float)w / K; H = (float)h / K;
++    glViewport(0, 0, w, h);
++    glDisable(GL_SCISSOR_TEST); glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_COLOR_LOGIC_OP);
++    glColorMask(1, 1, 1, 1);
++    glEnable(GL_BLEND);
++    glBlendEquation(GL_FUNC_ADD);
++    blend_func(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++    glBindSampler(0, 0);
++    glUseProgram(prog);
++    glBindVertexArray(no_vao);
++    return true;
++}
++
++// ---- the menu ---------------------------------------------------------------------------------
++enum Page { HOME, PICTURE, HDR, CONTROLS, KEYS, PADS, SOUND, LANGUAGE, ASK_RESTART, ASK_QUIT };
++struct Row {
++    std::string name, value, about;
++    std::function<void(int)> change;                 // -1 or +1: a choice
++    std::function<void()> press;                     // a button
++    bool on = true;
++    int section = -1;                                // a binding: the key file's section, the button
++    std::string bind;
++};
++MenuHost the_host;
++Page page = HOME;
++int focus = 0, slot = 0, home_focus = 0, wanted = -1;
++float scroll = 0;
++std::string want_name, notice;
++Uint64 want_until = 0, notice_until = 0;
++Settings at_start;                                   // as the game runs now: what differs waits for a restart
++bool known_start = false;
++MenuResult result = MenuResult::Stay;
++
++bool portuguese() {
++    if (g_settings.ui == "pt") return true;
++    if (g_settings.ui == "en") return false;
++    static const bool sys = [] {
++        int n = 0;
++        SDL_Locale** l = SDL_GetPreferredLocales(&n);
++        bool pt = l && n > 0 && l[0]->language && !std::strcmp(l[0]->language, "pt");
++        SDL_free(l);
++        return pt;
++    }();
++    return sys;
++}
++const char* T(const char* en, const char* pt) { return portuguese() ? pt : en; }
++bool pending() {
++    return g_settings.wide != at_start.wide || g_settings.scale != at_start.scale || g_settings.language != at_start.language;
++}
++void go(Page p) { page = p; focus = slot = 0; scroll = 0; wanted = -1; if (p == HOME) focus = home_focus; }
++void say(const std::string& s) { notice = s; notice_until = SDL_GetTicks() + 3500; }
++void changed() { settings_save(); the_host.apply(); }
++
++template <class V> Row choice(const char* name, V& v, std::vector<std::pair<V, std::string>> of, const char* about) {
++    size_t i = 0;
++    for (size_t k = 0; k < of.size(); ++k) if (of[k].first == v) i = k;
++    Row r;
++    r.name = name; r.about = about; r.value = of[i].second;
++    r.change = [&v, of, i](int d) { v = of[(i + of.size() + (size_t)(d + (int)of.size())) % of.size()].first; changed(); };
++    return r;
++}
++Row toggle(const char* name, bool& v, const char* about) { return choice<bool>(name, v, {{false, T("Off", "Desligado")}, {true, T("On", "Ligado")}}, about); }
++Row number(const char* name, int& v, int lo, int hi, int step, const char* unit, const char* about, const std::string& zero = "") {
++    Row r;
++    r.name = name; r.about = about;
++    r.value = v == 0 && !zero.empty() ? zero : std::to_string(v) + unit;
++    r.change = [&v, lo, hi, step, zero](int d) {
++        if (!zero.empty() && v == 0) v = d > 0 ? lo : 0;
++        else if (!zero.empty() && d < 0 && v <= lo) v = 0;
++        else v = std::clamp(v + d * step, lo, hi);
++        changed();
++    };
++    return r;
++}
++// a value of the key file, by steps
++Row key_number(const char* name, const char* key, float lo, float hi, float step, const char* about) {
++    auto v = the_host.get(MENU_PAD, key);
++    float f = v.empty() ? lo : (float)std::atof(v[0].c_str());
++    char b[32];
++    std::snprintf(b, sizeof b, "%.0f%%", f * 100);
++    Row r;
++    r.name = name; r.about = about; r.value = b;
++    r.change = [=](int d) {
++        char t[32];
++        std::snprintf(t, sizeof t, "%.2f", std::clamp(f + (float)d * step, lo, hi));
++        the_host.set(MENU_PAD, key, {t});
++    };
++    return r;
++}
++Row key_choice(const char* name, const char* key, const char* a, const char* a_text, const char* b, const char* b_text, const char* about) {
++    auto v = the_host.get(MENU_PAD, key);
++    bool second = !v.empty() && SDL_strcasecmp(v[0].c_str(), b) == 0;
++    Row r;
++    r.name = name; r.about = about; r.value = second ? b_text : a_text;
++    r.change = [=](int) { the_host.set(MENU_PAD, key, {second ? a : b}); };
++    return r;
++}
++Row button(const char* name, const char* about, std::function<void()> f) { Row r; r.name = name; r.about = about; r.press = std::move(f); return r; }
++
++std::vector<Row> rows() {
++    std::vector<Row> v;
++    const char* later = T("Takes effect when the game restarts.", "Vale a partir da próxima vez que o jogo abrir.");
++    switch (page) {
++    case PICTURE: {
++        v.push_back(toggle(T("Full screen", "Tela cheia"), g_settings.fullscreen, T("F11 switches it at any time.", "A tecla F11 alterna a qualquer momento.")));
++        if (the_host.can_wide)
++            v.push_back(choice<bool>(T("Picture shape", "Formato da imagem"), g_settings.wide,
++                {{false, T("16:9 (original)", "16:9 (original)")}, {true, T("Fill the screen", "Preencher a tela")}},
++                T("On an ultrawide monitor, shows more of the world at the sides. Takes effect when the game restarts.",
++                  "Em monitor ultrawide, mostra mais cenário nas laterais. Vale na próxima vez que o jogo abrir.")));
++        std::vector<std::pair<int, std::string>> s = {{0, T("Automatic", "Automática")}};
++        for (int i = 1; i <= 8; ++i) s.push_back({i, std::to_string(i) + "x (" + std::to_string(480 * i) + "p)"});
++        v.push_back(choice<int>(T("Internal resolution", "Resolução interna"), g_settings.scale, s,
++            T("Above your screen's, it smooths the edges and asks more of the graphics card. Takes effect when the game restarts.",
++              "Acima da resolução da tela, suaviza os contornos e exige mais da placa de vídeo. Vale na próxima vez que o jogo abrir.")));
++        v.push_back(choice<int>(T("Texture filter", "Filtro de texturas"), g_settings.anisotropy,
++            {{1, T("Original", "Original")}, {2, "2x"}, {4, "4x"}, {8, "8x"}, {16, "16x"}},
++            T("Keeps the ground and the walls sharp into the distance.", "Mantém chão e paredes nítidos ao longe.")));
++        v.push_back(toggle(T("Smooth full screen", "Tela cheia fluida"), g_settings.smooth,
++            T("Sets the monitor to 60 Hz, or a multiple, while the game fills the screen: the game has 60 frames a second.",
++              "Põe o monitor em 60 Hz, ou um múltiplo, enquanto o jogo ocupa a tela: o jogo tem 60 quadros por segundo.")));
++        v.push_back(toggle(T("Show frames per second", "Mostrar quadros por segundo"), g_settings.fps, ""));
++        break;
++    }
++    case HDR: {
++        static Uint64 next = 0;                          // Windows' switch, pressed meanwhile
++        if (SDL_GetTicks() >= next) { next = SDL_GetTicks() + 1000; the_host.refresh(the_host); }
++        const char* state = the_host.hdr_on ? T("Brighter stars, lava and light. Your screen is in HDR.", "Mais brilho em estrelas, lava e luzes. Sua tela está em HDR.")
++                                        : T("This screen is not in HDR: turn it on in Windows first (Win + Alt + B).", "Esta tela não está em HDR: ligue antes no Windows (Win + Alt + B).");
++        Row r = toggle("HDR", g_settings.hdr, state);
++        r.on = the_host.hdr_on || g_settings.hdr;
++        v.push_back(r);
++        std::string a = T("Automatic", "Automático"), w = a, p = a;
++        if (the_host.hdr_white > 0) w += " (" + std::to_string((int)std::lround(the_host.hdr_white)) + " nits)";
++        if (the_host.hdr_peak > 0) p += " (" + std::to_string((int)std::lround(the_host.hdr_peak)) + " nits)";
++        v.push_back(number(T("Picture brightness", "Brilho da imagem"), g_settings.hdr_white, 80, 500, 20, " nits",
++            T("How bright plain white is. Automatic: as Windows shows everything else.", "O brilho do branco comum. Automático: igual ao resto do Windows."), w));
++        v.push_back(number(T("Brightest point", "Brilho máximo"), g_settings.hdr_peak, 300, 4000, 100, " nits",
++            T("The most your screen can show. Automatic: what it says it can.", "O máximo que a tela alcança. Automático: o que ela informa."), p));
++        v.push_back(number(T("Highlights", "Intensidade dos brilhos"), g_settings.hdr_gain, 0, 100, 10, "%",
++            T("How much of that room the lights use.", "Quanto dessa folga as luzes usam.")));
++        for (size_t i = 1; i < v.size(); ++i) v[i].on = g_settings.hdr;
++        break;
++    }
++    case CONTROLS:
++        v.push_back(button(T("Keyboard and mouse", "Teclado e mouse"), T("Choose the key for each action.", "Escolha a tecla de cada ação."), [] { go(KEYS); }));
++        v.push_back(button(T("Gamepad buttons", "Botões do controle"), T("Choose the button for each action.", "Escolha o botão de cada ação."), [] { go(PADS); }));
++        v.push_back(key_choice(T("Motion pointer", "Ponteiro por movimento"), "Motion", "On", T("On", "Ligado"), "Off", T("Off", "Desligado"),
++            T("A pad with a gyroscope points as you turn it, and spins as you shake it.", "Um controle com giroscópio aponta quando você o gira, e gira o Mario quando sacudido.")));
++        v.push_back(key_number(T("Motion speed", "Velocidade do movimento"), "Remote Speed", 0.2f, 4.0f, 0.1f,
++            T("For the Wii Remote and pads with motion.", "Para o Wii Remote e controles com movimento.")));
++        v.push_back(key_number(T("Right stick speed", "Velocidade do analógico direito"), "Pointer Speed", 0.2f, 4.0f, 0.1f,
++            T("How fast the right stick moves the pointer.", "A rapidez com que o analógico direito move o ponteiro.")));
++        v.push_back(key_number(T("Stick dead zone", "Zona morta dos analógicos"), "Dead Zone", 0.0f, 0.5f, 0.05f,
++            T("Raise it if Mario walks with the stick at rest.", "Aumente se o Mario andar com o analógico parado.")));
++        v.push_back(key_choice(T("A and B on Nintendo pads", "A e B em controles Nintendo"), "Face Buttons", "Label", T("As printed", "Como impresso"), "Position", T("By place", "Pela posição"),
++            T("As printed: the button marked A is A on the screen.", "Como impresso: o botão marcado A é o A da tela.")));
++        v.push_back(button(T("Restore the default controls", "Restaurar controles padrão"), "", [] { the_host.reset_keys(); say(T("The default controls are back.", "Controles padrão restaurados.")); }));
++        break;
++    case KEYS: case PADS: {
++        static const struct { const char *key, *en, *pt; bool pad; } list[] = {
++            {"A", "Jump, confirm  (A)", "Pular, confirmar  (A)", true}, {"B", "Shoot Star Bits  (B)", "Atirar Star Bits  (B)", true},
++            {"Shake", "Spin  (shake)", "Girar  (sacudir)", true}, {"Z", "Crouch  (Z)", "Agachar  (Z)", true},
++            {"C", "Camera behind Mario  (C)", "Câmera atrás do Mario  (C)", true},
++            {"Stick Up", "Walk forward", "Andar para a frente", false}, {"Stick Down", "Walk back", "Andar para trás", false},
++            {"Stick Left", "Walk left", "Andar para a esquerda", false}, {"Stick Right", "Walk right", "Andar para a direita", false},
++            {"Walk", "Walk slowly (hold)", "Andar devagar (segurar)", false},
++            {"Up", "Camera up  (D-pad)", "Câmera para cima  (direcional)", true}, {"Down", "Camera down  (D-pad)", "Câmera para baixo  (direcional)", true},
++            {"Left", "Camera left  (D-pad)", "Câmera para a esquerda  (direcional)", true}, {"Right", "Camera right  (D-pad)", "Câmera para a direita  (direcional)", true},
++            {"Plus", "Pause  (+)", "Pausa  (+)", true}, {"Minus", "Button  -", "Botão  -", true},
++            {"1", "Button  1", "Botão  1", true}, {"2", "Button  2", "Botão  2", true}};
++        for (auto& l : list) {
++            if (page == PADS && !l.pad) continue;
++            Row r;
++            r.name = T(l.en, l.pt); r.bind = l.key; r.section = page == KEYS ? MENU_KEYS : MENU_PAD;
++            r.about = T("Choose a place and press the new key. Choosing it again and waiting clears it.", "Escolha um espaço e aperte a nova tecla. Para apagar, escolha e espere o tempo acabar.");
++            v.push_back(r);
++        }
++        break;
++    }
++    case SOUND:
++        v.push_back(number(T("Volume", "Volume"), g_settings.volume, 0, 100, 5, "%",
++            T("The note is as loud as the game will be.", "O toque tem o volume que o jogo vai ter.")));
++        v.back().change = [f = v.back().change](int d) { f(d); audio_blip(); };
++        break;
++    case LANGUAGE:
++        v.push_back(choice<std::string>(T("This menu", "Este menu"), g_settings.ui,
++            {{"", T("As Windows", "Igual ao Windows")}, {"en", "English"}, {"pt", "Português"}}, ""));
++        v.push_back(choice<std::string>(T("The game", "O jogo"), g_settings.language,
++            {{"", T("As it is", "Como está")}, {"en", "English"}, {"fr", "Français"}, {"es", "Español"}},
++            T("The languages on the American disc. Takes effect when the game restarts.", "Os idiomas do disco americano. Vale na próxima vez que o jogo abrir.")));
++        break;
++    default: break;
++    }
++    (void)later;
++    return v;
++}
++
++struct Pointer { float x, y; bool on, moved; } at;
++bool over(float x, float y, float w, float h) { return at.on && at.x >= x && at.x < x + w && at.y >= y && at.y < y + h; }
++
++// a channel's picture, in a box of 100 x 70 around cx, cy
++void icon(int i, float cx, float cy, Color c) {
++    switch (i) {
++    case 0: draw(TRIANGLE, cx - 26, cy - 30, 60, 60, c, c, 4); break;                                  // play
++    case 1:                                                                                          // a screen
++        draw(RING, cx - 48, cy - 32, 96, 56, c, c, 9, 6, c); box(cx - 20, cy + 29, 40, 6, 3, c); break;
++    case 2:                                                                                          // a sun
++        box(cx - 15, cy - 15, 30, 30, 15, c);
++        for (int k = 0; k < 8; ++k) { float a = (float)k * 0.7854f; box(cx + std::cos(a) * 29 - 4.5f, cy + std::sin(a) * 29 - 4.5f, 9, 9, 4.5f, c); }
++        break;
++    case 3:                                                                                          // a pad
++        box(cx - 48, cy - 24, 96, 46, 23, c); box(cx - 47, cy - 6, 28, 38, 14, c); box(cx + 19, cy - 6, 28, 38, 14, c);
++        box(cx - 35, cy - 4, 20, 6, 2, WHITE); box(cx - 28, cy - 11, 6, 20, 2, WHITE);
++        box(cx + 15, cy - 4, 9, 9, 4.5f, WHITE); box(cx + 27, cy - 11, 9, 9, 4.5f, WHITE); break;
++    case 4:                                                                                          // a loudspeaker
++        box(cx - 40, cy - 12, 20, 24, 4, c); draw(TRIANGLE, cx - 38, cy - 30, 46, 60, c, c, 3, 0, {}, 3.14159f);
++        box(cx + 14, cy - 10, 6, 20, 3, c); box(cx + 27, cy - 19, 6, 38, 3, c); box(cx + 40, cy - 28, 6, 56, 3, c); break;
++    case 5:                                                                                          // two balloons
++        box(cx - 46, cy - 30, 58, 40, 12, c); text("A", cx - 17, cy - 11, 26, WHITE, 1);
++        draw(BOX, cx - 8, cy - 8, 58, 40, WHITE, WHITE, 12, 4, c); text("Ã", cx + 21, cy + 11, 26, c, 1); break;
++    case 6:                                                                                          // round again
++        draw(RING, cx - 30, cy - 30, 60, 60, c, c, 30, 8, c); box(cx + 8, cy - 34, 30, 24, 2, rgb(0xFAFCFD));
++        draw(TRIANGLE, cx + 4, cy - 38, 30, 30, c, c, 1, 0, {}, 0.35f); break;
++    default:                                                                                         // a switch
++        draw(RING, cx - 29, cy - 27, 58, 58, c, c, 29, 8, c); box(cx - 9, cy - 34, 18, 34, 3, rgb(0xFAFCFD)); box(cx - 4, cy - 36, 8, 34, 4, c); break;
++    }
++}
++
++void background() {
++    draw(PAPER, 0, 0, W, H, rgb(0xF7F9FA), rgb(0xDDE3E7));
++}
++void bar() {
++    draw(BAR, 0, H - 150, W, 150, rgb(0xEEF1F3), rgb(0xCBD2D7), 0, 3.5f, BLUE);
++    std::time_t t = std::time(nullptr);
++    std::tm* l = std::localtime(&t);
++    char b[64];
++    std::strftime(b, sizeof b, "%H:%M", l);
++    text(b, W / 2, H - 64, 46, SOFT, 1);
++    static const char* en[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
++    static const char* pt[] = {"dom", "seg", "ter", "qua", "qui", "sex", "sáb"};
++    std::snprintf(b, sizeof b, portuguese() ? "%s %d/%d" : "%s %d/%d", portuguese() ? pt[l->tm_wday] : en[l->tm_wday],
++                  portuguese() ? l->tm_mday : l->tm_mon + 1, portuguese() ? l->tm_mon + 1 : l->tm_mday);
++    text(b, W / 2, H - 25, 20, SOFT, 1);
++}
++bool pill(const std::string& s, float x, float y, float w, bool focused) {
++    bool hot = over(x, y, w, 52);
++    draw(SHADOW, x, y + 4, w, 52, {0, 0, 0, 0.16f}, {0, 0, 0, 0.16f}, 26, 0, {}, 8);
++    draw(BOX, x, y, w, 52, WHITE, hot || focused ? rgb(0xD5F2FC) : rgb(0xE6EAED), 26, hot || focused ? 4.5f : 3, hot || focused ? BLUE : rgb(0x8ED8F0));
++    text(s, x + w / 2, y + 25, 22, INK, 1, w - 30);
++    return hot;
++}
++
++void home(const MenuInput& in) {
++    static const struct { const char *en, *pt; } names[] = {{"Continue", "Continuar"}, {"Picture", "Imagem"}, {"HDR", "HDR"}, {"Controls", "Controles"},
++                                                            {"Sound", "Som"}, {"Language", "Idioma"}, {"Restart", "Reiniciar"}, {"Quit", "Sair do jogo"}};
++    constexpr float tw = 246, th = 196, gap = 22;
++    float x0 = (W - 4 * tw - 3 * gap) / 2, y0 = (H - 130 - 2 * th - gap) / 2;
++    if (in.dx) focus = focus / 4 * 4 + (focus % 4 + in.dx + 4) % 4;
++    if (in.dy) focus = (focus + 4) % 8;
++    int hit = -1;
++    for (int i = 0; i < 8; ++i) {
++        float x = x0 + (float)(i % 4) * (tw + gap), y = y0 + (float)(i / 4) * (th + gap);
++        if (over(x, y, tw, th)) { hit = i; if (at.moved) focus = i; }
++    }
++    home_focus = focus;
++    for (int i = 0; i < 8; ++i) {
++        float x = x0 + (float)(i % 4) * (tw + gap), y = y0 + (float)(i / 4) * (th + gap);
++        bool f = i == focus;
++        float g = f ? 4.0f : 0.0f;
++        draw(SHADOW, x - g, y + 5 - g, tw + 2 * g, th + 2 * g, f ? Color{0.2f, 0.75f, 0.93f, 0.55f} : Color{0, 0, 0, 0.14f}, f ? Color{0.2f, 0.75f, 0.93f, 0.55f} : Color{0, 0, 0, 0.14f}, 26, 0, {}, 11);
++        draw(BOX, x - g, y - g, tw + 2 * g, th + 2 * g, WHITE, rgb(0xF0F3F5), 26, f ? 5.5f : 3, f ? BLUE : LINE);
++        icon(i, x + tw / 2, y + th / 2 - 22, f ? BLUE : rgb(0x9AA3AB));
++        text(T(names[i].en, names[i].pt), x + tw / 2, y + th - 34, 24, INK, 1, tw - 24);
++    }
++    bar();
++    if (pending()) text(T("Some changes wait for a restart.", "Algumas mudanças esperam o reinício."), W / 2, 36, 19, SOFT, 1);
++    int go_to = in.click ? hit : in.ok ? focus : -1;
++    if (in.back) result = MenuResult::Resume;
++    switch (go_to) {
++    case 0: result = MenuResult::Resume; break;
++    case 1: go(PICTURE); break;
++    case 2: go(HDR); break;
++    case 3: go(CONTROLS); break;
++    case 4: go(SOUND); break;
++    case 5: go(LANGUAGE); break;
++    case 6: go(ASK_RESTART); break;
++    case 7: go(ASK_QUIT); break;
++    default: break;
++    }
++}
++
++void ask(const MenuInput& in) {
++    bool quit = page == ASK_QUIT;
++    float w = 720, h = 300, x = (W - w) / 2, y = (H - h) / 2 - 20;
++    draw(SHADOW, x, y + 8, w, h, {0, 0, 0, 0.2f}, {0, 0, 0, 0.2f}, 30, 0, {}, 18);
++    draw(BOX, x, y, w, h, WHITE, rgb(0xEEF2F4), 30, 4, BLUE);
++    text(quit ? T("Quit the game?", "Sair do jogo?") : T("Restart the game?", "Reiniciar o jogo?"), W / 2, y + 78, 34, INK, 1);
++    text(T("What you have not saved is lost.", "O que você não salvou se perde."), W / 2, y + 130, 22, SOFT, 1);
++    if (in.dx) focus ^= 1;
++    bool a = over(x + 60, y + 200, 280, 52), b = over(x + w - 340, y + 200, 280, 52);
++    if (at.moved && a) focus = 0;
++    if (at.moved && b) focus = 1;
++    pill(T("No", "Não"), x + 60, y + 200, 280, focus == 0);
++    pill(T("Yes", "Sim"), x + w - 340, y + 200, 280, focus == 1);
++    if (in.back || (in.click && a) || (in.ok && focus == 0)) go(HOME);
++    else if ((in.click && b) || (in.ok && focus == 1)) result = quit ? MenuResult::Quit : MenuResult::Restart;
++}
++
++void list(const MenuInput& in) {
++    static const char* titles[][2] = {{"", ""}, {"Picture", "Imagem"}, {"HDR", "HDR"}, {"Controls", "Controles"}, {"Keyboard and mouse", "Teclado e mouse"},
++                                      {"Gamepad buttons", "Botões do controle"}, {"Sound", "Som"}, {"Language", "Idioma"}};
++    std::vector<Row> v = rows();
++    const int n = (int)v.size(), slots = page == KEYS ? 3 : 2;
++    constexpr float rh = 60, top = 104;
++    const float w = std::min(W - 80, 1120.0f), x = (W - w) / 2, bottom = H - 152, room = bottom - top;
++    const float bx = x, by = H - 72, bw = 210;                       // Back
++    const bool capturing = wanted >= 0;
++    if (!capturing) {
++        if (in.dy) { focus = std::clamp(focus + in.dy, 0, n); }
++        if (focus < n && v[(size_t)focus].section >= 0 && in.dx) slot = (slot + in.dx + slots) % slots;
++        scroll -= in.wheel * rh;
++        if (in.dy && focus < n) scroll = std::clamp(scroll, (float)(focus + 1) * rh - room, (float)focus * rh);
++    }
++    scroll = std::clamp(scroll, 0.0f, std::max(0.0f, (float)n * rh - room));
++    const float sw = 168, sg = 10;                                   // a binding's places
++    int hit = -1, hit_slot = -1, hit_side = 0;
++    for (int i = 0; i < n; ++i) {
++        float y = top + (float)i * rh - scroll;
++        if (y < top - 1 || y + rh > bottom + 1) continue;
++        if (!capturing && over(x, y, w, rh - 8)) {
++            hit = i;
++            if (at.moved) focus = i;
++            if (v[(size_t)i].section >= 0) {
++                for (int s = 0; s < slots; ++s)
++                    if (over(x + w - (float)(slots - s) * (sw + sg), y, sw, rh)) { hit_slot = s; if (at.moved) slot = s; }
++            } else if (v[(size_t)i].change) hit_side = at.x < x + w - 210 ? -1 : 1;
++        }
++    }
++    if (at.moved && over(bx, by, bw, 52)) focus = n;
++
++    text(T(titles[page][0], titles[page][1]), x + 6, 50, 36, INK);
++    if (page == PADS || page == CONTROLS) text(the_host.devices(), x + w - 6, 52, 18, SOFT, 2, w - 420);
++    if (page == PICTURE && pending()) text(T("Restart the game to see every change.", "Reinicie o jogo para ver todas as mudanças."), x + w - 6, 52, 18, BLUE, 2);
++    draw(BOX, x, 84, w, 3, BLUE, BLUE, 1.5f);
++    for (int i = 0; i < n; ++i) {
++        const Row& r = v[(size_t)i];
++        float y = top + (float)i * rh - scroll, h = rh - 8;
++        if (y < top - 1 || y + rh > bottom + 1) continue;
++        bool f = i == focus;
++        Color ink = r.on ? INK : rgb(0xB9C0C6);
++        draw(SHADOW, x, y + 2, w, h, {0, 0, 0, 0.10f}, {0, 0, 0, 0.10f}, 16, 0, {}, 5);
++        draw(BOX, x, y, w, h, WHITE, f ? rgb(0xE4F6FD) : rgb(0xF5F7F8), 16, f ? 4 : 2, f ? BLUE : LINE);
++        text(r.name, x + 26, y + h / 2 - 1, 23, ink, 0, r.section >= 0 ? w - (float)slots * (sw + sg) - 40 : w - 460);
++        if (r.section >= 0) {
++            auto keys = the_host.get(r.section, r.bind);
++            for (int s = 0; s < slots; ++s) {
++                float sx = x + w - (float)(slots - s) * (sw + sg);
++                bool sf = f && s == slot, want = sf && capturing;
++                draw(BOX, sx, y + 7, sw, h - 14, want ? BLUE : sf ? WHITE : rgb(0xF1F4F6), want ? BLUE : sf ? WHITE : rgb(0xE6EAED), 12, sf ? 3 : 1.5f, sf ? BLUE : LINE);
++                std::string k = (size_t)s < keys.size() ? the_host.label(r.section, keys[(size_t)s]) : "";
++                if (want) k = T("Press...", "Aperte...");
++                text(k.empty() ? "—" : k, sx + sw / 2, y + h / 2 - 1, 19, want ? WHITE : k.empty() ? LINE : INK, 1, sw - 16);
++            }
++        } else if (r.change) {
++            text(r.value, x + w - 210, y + h / 2 - 1, 23, r.on ? (f ? rgb(0x1B9CCB) : INK) : ink, 1, 300);
++            Color c = r.on && f ? BLUE : LINE;
++            draw(TRIANGLE, x + w - 392, y + h / 2 - 10, 20, 20, c, c, 1, 0, {}, 3.14159f);
++            draw(TRIANGLE, x + w - 48, y + h / 2 - 10, 20, 20, c, c, 1);
++        } else draw(TRIANGLE, x + w - 48, y + h / 2 - 10, 20, 20, f ? BLUE : LINE, f ? BLUE : LINE, 1);
++    }
++    if ((float)n * rh > room + 1) {                                  // where the list is
++        float t = room / ((float)n * rh), s = scroll / ((float)n * rh);
++        box(x + w + 14, top, 8, room - 8, 4, rgb(0xD3D9DD));
++        box(x + w + 14, top + s * (room - 8), 8, t * (room - 8), 4, BLUE);
++    }
++    draw(BOX, 0, H - 138, W, 138, rgb(0xEEF1F3), rgb(0xCBD2D7), 0);
++    draw(BOX, 0, H - 138, W, 3, BLUE, BLUE);
++    std::string line = SDL_GetTicks() < notice_until ? notice : focus < n ? v[(size_t)focus].about : std::string();
++    text(line, W / 2, H - 106, 20, INK, 1, W - 60);
++    pill(T("Back", "Voltar"), bx, by, bw, focus == n);
++
++    if (capturing) {
++        Row r;
++        for (const Row& q : v) if (q.bind == want_name) r = q;
++        auto keys = the_host.get(wanted, want_name);
++        Uint64 now = SDL_GetTicks();
++        if (!in.captured.empty() || now > want_until) {
++            if (in.captured.empty()) { if ((size_t)slot < keys.size()) keys.erase(keys.begin() + slot); }
++            else {
++                // a key does one thing: what else it did loses it
++                for (const Row& q : v) {
++                    auto k = the_host.get(q.section, q.bind);
++                    auto e = std::remove(k.begin(), k.end(), in.captured);
++                    if (q.bind != want_name && e != k.end()) {
++                        k.erase(e, k.end());
++                        the_host.set(q.section, q.bind, k);
++                        say(std::string(T("It was also used by: ", "Também era usado por: ")) + q.name);
++                    }
++                }
++                keys.erase(std::remove(keys.begin(), keys.end(), in.captured), keys.end());
++                if ((size_t)slot < keys.size()) keys[(size_t)slot] = in.captured;
++                else keys.push_back(in.captured);
++            }
++            the_host.set(wanted, want_name, keys);
++            wanted = -1;
++        } else {
++            char b[160];
++            std::snprintf(b, sizeof b, T("Press the new key or button... %d", "Aperte a nova tecla ou botão... %d"), (int)((want_until - now) / 1000) + 1);
++            notice = b; notice_until = now + 50;
++        }
++        return;
++    }
++    if (in.back || (in.click && over(bx, by, bw, 52)) || (in.ok && focus == n)) {
++        Page from = page;
++        go(from == KEYS || from == PADS ? CONTROLS : HOME);
++        if (from == PADS) focus = 1;
++        return;
++    }
++    int i = in.click ? hit : focus < n ? focus : -1;
++    if (i < 0 || i >= n) return;
++    const Row& r = v[(size_t)i];
++    if (!r.on) return;
++    if (r.section >= 0) {
++        if (in.click && hit_slot < 0) return;
++        if (in.click) slot = hit_slot;
++        if (in.ok || in.click) { wanted = r.section; want_name = r.bind; focus = i; want_until = SDL_GetTicks() + 5000; }
++    } else if (r.change) {
++        if (in.click) r.change(hit_side);
++        else if (in.dx) r.change(in.dx);
++        else if (in.ok) r.change(1);
++    } else if (r.press && (in.ok || in.click)) r.press();
++}
++}  // namespace
++
++bool menu_ready() { return fonts(); }
++int menu_capture() { return wanted; }
++void menu_open(const MenuHost& h) {
++    the_host = h;
++    if (!known_start) { at_start = g_settings; known_start = true; }
++    home_focus = 0;
++    result = MenuResult::Stay;
++    go(HOME);
++}
++
++MenuResult menu_frame(const MenuInput& in, int w, int h) {
++    if (!begin(w, h)) return MenuResult::Stay;
++    ++frame_no;
++    result = MenuResult::Stay;
++    static bool by_pointer = true;
++    if (in.moved || in.click) by_pointer = true;
++    else if (in.dx || in.dy) by_pointer = false;
++    at = {in.x / K, in.y / K, in.pointer && by_pointer, in.moved};
++    background();
++    if (page == HOME) home(in);
++    else if (page == ASK_QUIT || page == ASK_RESTART) { bar(); ask(in); }
++    else list(in);
++    if (at.on) {
++        draw(HAND, at.x - 16, at.y - 4, 52, 60, {0, 0, 0, 0.22f}, {0, 0, 0, 0.22f});
++        draw(HAND, at.x - 20, at.y - 9, 52, 60, WHITE, rgb(0xE6F5FB), 0, 3, rgb(0x2E7FA5));
++    }
++    for (auto i = labels.begin(); i != labels.end();)                // text not seen for a while
++        if (i->second.used + 600 < frame_no) { if (i->second.tex) glDeleteTextures(1, &i->second.tex); i = labels.erase(i); } else ++i;
++    return result;
++}
++
++void menu_text(const std::string& s, float x, float y, float size, int w, int h) {
++    if (!fonts() || !begin(w, h)) return;
++    ++frame_no;
++    text(s, x + 1.5f, y + 1.5f, size, {0, 0, 0, 0.7f});
++    text(s, x, y, size, WHITE);
++    for (auto i = labels.begin(); i != labels.end();)
++        if (i->second.used + 600 < frame_no) { if (i->second.tex) glDeleteTextures(1, &i->second.tex); i = labels.erase(i); } else ++i;
++}
++
++void menu_restart() {
++#ifdef _WIN32
++    if (std::getenv("WIIKIT_LAUNCHER")) std::_Exit(75);
++    std::wstring cmd = GetCommandLineW();
++    STARTUPINFOW si = {};
++    si.cb = sizeof si;
++    PROCESS_INFORMATION pi = {};
++    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) rt_log("menu: cannot start again: %lu", GetLastError());
++#endif
++}
+diff --git a/runtime/menu.h b/runtime/menu.h
+new file mode 100644
+index 0000000..8ed284f
+--- /dev/null
++++ b/runtime/menu.h
+@@ -0,0 +1,36 @@
++// wiikit runtime — the port's menu (Esc): the picture, the sound, the
++// controls. Drawn with OpenGL over the paused game; its text comes from a
++// font of the system (Windows only: elsewhere menu_ready says no).
++#pragma once
++#include <functional>
++#include <string>
++#include <vector>
++
++struct MenuInput {
++    float x = 0, y = 0;                      // the pointer, in pixels
++    bool pointer = false, moved = false;     // it is over the window; it moved since the last frame
++    bool ok = false, click = false, back = false;   // pressed now: A or Enter; the pointer's button; B or Esc
++    int dx = 0, dy = 0;                      // a step of the D-pad or the arrows
++    float wheel = 0;
++    std::string captured;                    // the key or button pressed, while menu_capture() asks for one
++};
++enum { MENU_KEYS = 0, MENU_PAD = 1 };        // the key file's sections: the keys and the mouse, the gamepad
++struct MenuHost {
++    std::function<std::vector<std::string>(int section, const std::string& name)> get;   // what is bound to it, or its value
++    std::function<void(int section, const std::string& name, const std::vector<std::string>&)> set;
++    std::function<std::string(int section, const std::string& key)> label;   // a key's name for people
++    std::function<void()> reset_keys;
++    std::function<void()> apply;             // g_settings changed: what can take effect now does
++    std::function<std::string()> devices;    // what is plugged in, for people
++    bool can_wide = false, hdr_on = false;   // the port draws wider; the display is in HDR now
++    float hdr_peak = 0, hdr_white = 0;
++    std::function<void(MenuHost&)> refresh;  // the display's fields, again
++};
++enum class MenuResult { Stay, Resume, Restart, Quit };
++bool menu_ready();                           // false: no menu here
++void menu_open(const MenuHost& host);
++int  menu_capture();                         // -1, or the section a key is wanted for
++// One frame, into the bound framebuffer of w x h pixels, all of it.
++MenuResult menu_frame(const MenuInput& in, int w, int h);
++void menu_restart();                         // the same command again, or exit code 75 for a launcher that does it (WIIKIT_LAUNCHER)
++void menu_text(const std::string& text, float x, float y, float size, int w, int h);   // over the game, white
 diff --git a/runtime/rso.cpp b/runtime/rso.cpp
 index b65dca0..153bca9 100644
 --- a/runtime/rso.cpp
@@ -629,7 +1665,7 @@ index b65dca0..153bca9 100644
 +    if (!orig_unlink) rt_log("rso: no RSOUnLinkList: modules stay where they were first linked");
  }
 diff --git a/runtime/rt.h b/runtime/rt.h
-index daf73d5..cb50c7b 100644
+index daf73d5..d00042d 100644
 --- a/runtime/rt.h
 +++ b/runtime/rt.h
 @@ -92,6 +92,9 @@ void wpad_install();                               // WPAD/KPAD hooks
@@ -650,24 +1686,144 @@ index daf73d5..cb50c7b 100644
  void wpad_set_classic_filter(WpadClassicFilter f);
  void wpad_filter_classic(int chan, ClassicState& s);  // the port's filter, if it has one
  
+@@ -109,6 +113,9 @@ void wpad_filter_classic(int chan, ClassicState& s);  // the port's filter, if i
+ void ax_command_list(uint32_t addr);               // the AX micro-code: mix one frame
+ uint8_t aram_read(uint32_t addr);                  // the GameCube's ARAM (hw.cpp), where its AX reads samples
+ bool ax_load_coefs(const char* dir);               // dsp_coef.bin: the polyphase resampler's table
++void audio_hold(bool on);                          // the game is stopped (the menu): its sound fades out, and back in after
++void audio_blip();                                // a short note, to hear the volume while it is held
++void audio_volume(float v);                       // 0..1
+ void audio_init(bool enabled);                     // the host's audio device (SDL3); false: none
+ // A block the AI DMA starts playing: frames of big-endian 16-bit stereo,
+ // right then left, as the Wii's AI reads them.
 diff --git a/runtime/runtime.cmake b/runtime/runtime.cmake
-index 1f97bc4..8a53490 100644
+index 1f97bc4..827b795 100644
 --- a/runtime/runtime.cmake
 +++ b/runtime/runtime.cmake
-@@ -10,7 +10,7 @@ set(_rt ${CMAKE_CURRENT_LIST_DIR})
+@@ -10,8 +10,8 @@ set(_rt ${CMAKE_CURRENT_LIST_DIR})
  add_library(wiikit_core OBJECT ${_rt}/core.cpp ${_rt}/mem.cpp ${_rt}/rso.cpp)
  add_library(wiikit_stub OBJECT ${_rt}/services_stub.cpp)
  add_library(wiikit_hw OBJECT ${_rt}/os.cpp ${_rt}/hw.cpp ${_rt}/gx.cpp ${_rt}/ios.cpp ${_rt}/sysconf.cpp
 -            ${_rt}/disc.cpp ${_rt}/boot.cpp ${_rt}/wpad.cpp ${_rt}/ax.cpp ${_rt}/audio.cpp
-+            ${_rt}/disc.cpp ${_rt}/boot.cpp ${_rt}/wpad.cpp ${_rt}/ax.cpp ${_rt}/jaudio.cpp ${_rt}/audio.cpp
-             ${_rt}/video.cpp ${_rt}/gxshader.cpp ${_rt}/gxtex.cpp)
+-            ${_rt}/video.cpp ${_rt}/gxshader.cpp ${_rt}/gxtex.cpp)
++            ${_rt}/disc.cpp ${_rt}/boot.cpp ${_rt}/wpad.cpp ${_rt}/wiimote.cpp ${_rt}/ax.cpp ${_rt}/jaudio.cpp ${_rt}/audio.cpp
++            ${_rt}/video.cpp ${_rt}/hdr.cpp ${_rt}/menu.cpp ${_rt}/settings.cpp ${_rt}/gxshader.cpp ${_rt}/gxtex.cpp)
  find_package(SDL3 REQUIRED CONFIG)
  target_link_libraries(wiikit_hw PUBLIC SDL3::SDL3)
+ foreach(t wiikit_core wiikit_stub wiikit_hw)
+diff --git a/runtime/settings.cpp b/runtime/settings.cpp
+new file mode 100644
+index 0000000..661e88e
+--- /dev/null
++++ b/runtime/settings.cpp
+@@ -0,0 +1,62 @@
++// wiikit runtime — the settings file (settings.h): "name = value" lines.
++#include "settings.h"
++#include "rt.h"
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++
++Settings g_settings;
++namespace {
++std::string file;
++struct Item { const char* name; bool* b; int* i; std::string* s; int lo, hi; };
++const Item items[] = {
++    {"Fullscreen", &g_settings.fullscreen, nullptr, nullptr, 0, 0},
++    {"Wide Picture", &g_settings.wide, nullptr, nullptr, 0, 0},
++    {"Internal Resolution", nullptr, &g_settings.scale, nullptr, 0, 8},
++    {"Texture Filter", nullptr, &g_settings.anisotropy, nullptr, 1, 16},
++    {"Smooth Fullscreen", &g_settings.smooth, nullptr, nullptr, 0, 0},
++    {"Show FPS", &g_settings.fps, nullptr, nullptr, 0, 0},
++    {"HDR", &g_settings.hdr, nullptr, nullptr, 0, 0},
++    {"HDR White", nullptr, &g_settings.hdr_white, nullptr, 0, 500},
++    {"HDR Peak", nullptr, &g_settings.hdr_peak, nullptr, 0, 4000},
++    {"HDR Highlights", nullptr, &g_settings.hdr_gain, nullptr, 0, 100},
++    {"Volume", nullptr, &g_settings.volume, nullptr, 0, 100},
++    {"Game Language", nullptr, nullptr, &g_settings.language, 0, 0},
++    {"Menu Language", nullptr, nullptr, &g_settings.ui, 0, 0},
++};
++std::string trim(const std::string& t) {
++    size_t a = t.find_first_not_of(" \t\r\n"), b = t.find_last_not_of(" \t\r\n");
++    return a == std::string::npos ? std::string() : t.substr(a, b - a + 1);
++}
++}  // namespace
++
++void settings_load(const std::string& path) {
++    file = path;
++    FILE* f = std::fopen(path.c_str(), "rb");
++    if (!f) return;
++    char line[512];
++    while (std::fgets(line, sizeof line, f)) {
++        std::string l = trim(line);
++        size_t eq = l.find('=');
++        if (l.empty() || l[0] == '#' || eq == std::string::npos) continue;
++        std::string name = trim(l.substr(0, eq)), v = trim(l.substr(eq + 1));
++        for (const Item& i : items) {
++            if (name != i.name) continue;
++            if (i.b) *i.b = v == "On";
++            if (i.i) *i.i = std::clamp(std::atoi(v.c_str()), i.lo, i.hi);
++            if (i.s) *i.s = v.substr(0, 8);
++        }
++    }
++    std::fclose(f);
++}
++
++void settings_save() {
++    if (file.empty()) return;
++    FILE* f = std::fopen((file + ".new").c_str(), "wb");
++    if (!f) { rt_log("settings: cannot write %s", file.c_str()); return; }
++    std::fputs("# The menu's settings (Esc in the game). Delete the file for the defaults.\n", f);
++    for (const Item& i : items)
++        std::fprintf(f, "%s = %s\n", i.name, i.b ? (*i.b ? "On" : "Off") : i.s ? i.s->c_str() : std::to_string(*i.i).c_str());
++    bool ok = std::fclose(f) == 0;
++    if (ok) { std::remove(file.c_str()); std::rename((file + ".new").c_str(), file.c_str()); }
++}
+diff --git a/runtime/settings.h b/runtime/settings.h
+new file mode 100644
+index 0000000..19ffc97
+--- /dev/null
++++ b/runtime/settings.h
+@@ -0,0 +1,22 @@
++// wiikit runtime — what the player sets in the menu (menu.h), kept in a text
++// file beside the key file. The command line has the last word for a run.
++#pragma once
++#include <string>
++
++struct Settings {
++    bool fullscreen = false;
++    bool wide = false;                       // the picture in the display's shape (a port that can: video_allow_wide)
++    int scale = 0;                           // internal resolution; 0: from the display
++    int anisotropy = 16;
++    bool smooth = true;                      // fullscreen at a multiple of 60 Hz
++    bool fps = false;                        // frames a second in a corner
++    bool hdr = false;
++    int hdr_white = 0, hdr_peak = 0;         // nits; 0: what Windows and the display say
++    int hdr_gain = 60;                       // highlights, percent of the display's headroom
++    int volume = 100;
++    std::string language;                    // the game's (--language); empty: as it is
++    std::string ui;                          // the menu's: en, pt; empty: the system's
++};
++extern Settings g_settings;
++void settings_load(const std::string& path);
++void settings_save();
 diff --git a/runtime/video.cpp b/runtime/video.cpp
-index 8fa3ddb..67715ff 100644
+index 8fa3ddb..3eaf420 100644
 --- a/runtime/video.cpp
 +++ b/runtime/video.cpp
-@@ -22,6 +22,7 @@
+@@ -14,14 +14,19 @@
+ // register names is presented on a 4:3 or 16:9 screen (SYSCONF), as large as
+ // the window allows.
+ #include "video.h"
++#include "wiimote.h"
+ #include "gl.h"
++#include "hdr.h"
++#include "menu.h"
+ #include "rt.h"
++#include "settings.h"
+ #include <SDL3/SDL.h>
+ #include <algorithm>
+ #include <atomic>
  #include <cstddef>
  #include <cstdlib>
  #include <chrono>
@@ -675,7 +1831,32 @@ index 8fa3ddb..67715ff 100644
  #include <cmath>
  #include <condition_variable>
  #include <cstring>
-@@ -625,6 +626,7 @@ void set_ps_uniforms() {
+@@ -31,6 +36,7 @@
+ #include <string>
+ #include <unordered_map>
+ #include <unordered_set>
++#include <utility>
+ #include <vector>
+ 
+ #define WIIKIT_GL_DEFINE(T, n) T n = nullptr;
+@@ -40,6 +46,8 @@ WIIKIT_GL_FUNCS(WIIKIT_GL_DEFINE)
+ std::string gx_shader_key(const uint32_t* bp, const uint32_t* xf, uint8_t vflags);
+ void gx_shader_gen(const uint32_t* bp, const uint32_t* xf, uint8_t vflags, std::string& vs, std::string& fs);
+ 
++bool video_can_wide = false;
++
+ namespace {
+ 
+ VideoOptions opt;
+@@ -81,6 +89,7 @@ struct PSUniforms {                                // gxshader.cpp's uniform blo
+ 
+ // ---- GL objects -------------------------------------------------------------------------------
+ SDL_Window* win = nullptr;
++float anisotropy = 1, anisotropy_most = 1;         // the filter's, and the most the card does, up to 16
+ int S = 1;                                         // EFB scale
+ GLuint efb_fbo, efb_col, efb_dep, copy_fbo, vao, empty_vao, vbo, quad_ibo, xf_ubo, ps_ubo, samplers[8];
+ GLuint copy_prog;
+@@ -625,6 +634,7 @@ void set_ps_uniforms() {
      u.alpha[0] = (int32_t)(bp[0xF3] & 255);
      u.alpha[1] = (int32_t)(bp[0xF3] >> 8 & 255);
      u.alpha[2] = (int32_t)(bp[0x42] & 255);
@@ -683,7 +1864,116 @@ index 8fa3ddb..67715ff 100644
      for (int m = 0; m < 8; ++m) {
          uint32_t img0 = bp[0x88 + (m & 3) + (m >= 4 ? 0x20 : 0)];
          u.texdim[m][0] = 1.0f / (float)(((img0 & 0x3FF) + 1) * 128);
-@@ -1042,7 +1044,9 @@ Rect picture_rect(float w, float h) {
+@@ -703,6 +713,8 @@ void bind_textures() {
+             glSamplerParameteri(s, GL_TEXTURE_WRAP_T, wrap[m0 >> 2 & 3]);
+             glSamplerParameteri(s, GL_TEXTURE_MAG_FILTER, (m0 >> 4 & 1) ? GL_LINEAR : GL_NEAREST);
+             glSamplerParameteri(s, GL_TEXTURE_MIN_FILTER, minf[m0 >> 5 & 7]);
++            // a surface seen at a slant stays sharp: textures the game filters between mipmaps
++            glSamplerParameterf(s, 0x84FE /* GL_TEXTURE_MAX_ANISOTROPY */, (m0 >> 4 & 1) && (m0 >> 5 & 7) == 6 ? anisotropy : 1.0f);
+             glSamplerParameterf(s, GL_TEXTURE_LOD_BIAS, (float)(int8_t)(m0 >> 9 & 0xFF) / 32.0f);
+             glSamplerParameterf(s, GL_TEXTURE_MIN_LOD, (float)(m1 & 0xFF) / 16.0f);
+             glSamplerParameterf(s, GL_TEXTURE_MAX_LOD, (float)(m1 >> 8 & 0xFF) / 16.0f);
+@@ -871,44 +883,65 @@ void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces)
+ // ---- the record -----------------------------------------------------------------------------------
+ template <class T> T rd(const uint8_t*& p) { T v; std::memcpy(&v, p, sizeof v); p += sizeof v; return v; }
+ 
+-// The EFB at its native size: the pixel at each native position's top-left
+-// sample of the scaled EFB (rows from the top, as the EFB copies read it).
++// The EFB at its native size: the sample at the middle of each native pixel
++// of the scaled EFB (rows from the top, as the EFB copies read it). The card
++// picks them: a game may read the EFB every frame, and at a high scale all
++// of it would take longer to bring back than a frame lasts.
+ void efb_readback() {
+-    int W = EFB_W * S, H = EFB_H * S;
+-    std::vector<uint8_t> px((size_t)W * H * 4);
+-    std::vector<float> dz((size_t)W * H);
+-    glBindFramebuffer(GL_READ_FRAMEBUFFER, efb_fbo);
++    static GLuint fbo = 0, col = 0, dep = 0;
++    if (!fbo) {
++        glCreateTextures(GL_TEXTURE_2D, 1, &col);
++        glTextureStorage2D(col, 1, GL_RGBA8, EFB_W, EFB_H);
++        glCreateTextures(GL_TEXTURE_2D, 1, &dep);
++        glTextureStorage2D(dep, 1, GL_DEPTH_COMPONENT32F, EFB_W, EFB_H);
++        glCreateFramebuffers(1, &fbo);
++        glNamedFramebufferTexture(fbo, GL_COLOR_ATTACHMENT0, col, 0);
++        glNamedFramebufferTexture(fbo, GL_DEPTH_ATTACHMENT, dep, 0);
++    }
++    std::vector<uint8_t> px((size_t)EFB_W * EFB_H * 4);
++    std::vector<float> dz((size_t)EFB_W * EFB_H);
++    glDisable(GL_SCISSOR_TEST);
++    glBlitNamedFramebuffer(efb_fbo, fbo, 0, 0, EFB_W * S, EFB_H * S, 0, 0, EFB_W, EFB_H, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST);
++    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+     glPixelStorei(GL_PACK_ALIGNMENT, 1);
+-    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+-    glReadPixels(0, 0, W, H, GL_DEPTH_COMPONENT, GL_FLOAT, dz.data());
++    glReadPixels(0, 0, EFB_W, EFB_H, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
++    glReadPixels(0, 0, EFB_W, EFB_H, GL_DEPTH_COMPONENT, GL_FLOAT, dz.data());
++    glBindFramebuffer(GL_READ_FRAMEBUFFER, efb_fbo);
+     std::lock_guard<std::mutex> lk(rb_mx);
+-    rb_argb->resize((size_t)EFB_W * EFB_H);
+-    rb_z->resize((size_t)EFB_W * EFB_H);
+-    for (int y = 0; y < EFB_H; ++y)
+-        for (int x = 0; x < EFB_W; ++x) {
+-            size_t s = (size_t)y * S * W + (size_t)x * S, d = (size_t)y * EFB_W + x;
+-            const uint8_t* c = &px[s * 4];
+-            (*rb_argb)[d] = (uint32_t)c[3] << 24 | (uint32_t)c[0] << 16 | (uint32_t)c[1] << 8 | c[2];
+-            (*rb_z)[d] = (uint32_t)(std::clamp(dz[s], 0.0f, 1.0f) * 16777215.0f);
+-        }
++    rb_argb->resize(dz.size());
++    rb_z->resize(dz.size());
++    for (size_t d = 0; d < dz.size(); ++d) {
++        const uint8_t* c = &px[d * 4];
++        (*rb_argb)[d] = (uint32_t)c[3] << 24 | (uint32_t)c[0] << 16 | (uint32_t)c[1] << 8 | c[2];
++        (*rb_z)[d] = (uint32_t)(std::clamp(dz[d], 0.0f, 1.0f) * 16777215.0f);
++    }
+     rb_ready = true;
+     rb_cv.notify_all();
+ }
+ 
+-// An EFB copy to texture at its native size: the top-left sample of each
+-// native pixel of the scaled copy (rows from the top, as it was copied).
++// An EFB copy to texture at its native size, the same way (rows from the
++// top, as it was copied).
+ void copy_readback(uint32_t addr) {
++    static GLuint fbo = 0;
++    static Tex small;
+     std::lock_guard<std::mutex> lk(rb_mx);
+     rb_rgba->assign((size_t)rb_w * rb_h * 4, 0);
+     auto it = efb_copies.find(addr);
+     if (it != efb_copies.end() && it->second.name) {
+         const Tex& t = it->second;
+-        std::vector<uint8_t> px((size_t)t.w * t.h * 4);
+-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+-        glGetTextureImage(t.name, 0, GL_RGBA, GL_UNSIGNED_BYTE, (GLsizei)px.size(), px.data());
+-        for (int y = 0; y < rb_h && y * S < t.h; ++y)
+-            for (int x = 0; x < rb_w && x * S < t.w; ++x)
+-                std::memcpy(&(*rb_rgba)[((size_t)y * rb_w + x) * 4], &px[((size_t)y * S * t.w + (size_t)x * S) * 4], 4);
++        int w = std::min(rb_w, t.w / S), h = std::min(rb_h, t.h / S);
++        if (w > 0 && h > 0) {
++            if (!fbo) glCreateFramebuffers(1, &fbo);
++            ensure_tex(small, w, h, 1);
++            glNamedFramebufferTexture(fbo, GL_COLOR_ATTACHMENT0, small.name, 0);
++            glNamedFramebufferTexture(copy_fbo, GL_COLOR_ATTACHMENT0, t.name, 0);
++            glDisable(GL_SCISSOR_TEST);
++            glBlitNamedFramebuffer(copy_fbo, fbo, 0, 0, w * S, h * S, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++            std::vector<uint8_t> px((size_t)w * h * 4);
++            glPixelStorei(GL_PACK_ALIGNMENT, 1);
++            glGetTextureImage(small.name, 0, GL_RGBA, GL_UNSIGNED_BYTE, (GLsizei)px.size(), px.data());
++            for (int y = 0; y < h; ++y) std::memcpy(&(*rb_rgba)[(size_t)y * rb_w * 4], &px[(size_t)y * w * 4], (size_t)w * 4);
++        }
+     }
+     rb_ready = true;
+     rb_cv.notify_all();
+@@ -1026,7 +1059,7 @@ namespace {
+ // centred too (360 for a game letterboxing 16:9 on a 4:3 screen).
+ struct Rect { float x, y, w, h; };
+ Rect picture_rect(float w, float h) {
+-    float aspect = opt.widescreen ? 16.0f / 9 : 4.0f / 3;
++    float aspect = video_aspect();
+     float sw = w, sh = w / aspect;
+     if (sh > h) { sh = h; sw = h * aspect; }
+     float ph = sh * (float)std::min<uint32_t>(vi_lines.load(), 480) / 480;
+@@ -1042,7 +1075,9 @@ Rect picture_rect(float w, float h) {
  // (video_classic); a file without one takes the defaults' for it.
  // a key or a mouse button (mask); drag: only while the mouse moves fast with the button held;
  // classic: bits are the Classic's (KPAD's bits, and the sticks' directions from kStick)
@@ -694,15 +1984,17 @@ index 8fa3ddb..67715ff 100644
  // not Remote buttons: the Remote raised, pointing up (PadState::tilt)
  constexpr uint32_t kRaisePlus = 1u << 24, kRaiseMinus = 1u << 25;
  constexpr uint32_t kWalk = 1u << 26;                // the Nunchuk's stick at half its travel
-@@ -1055,6 +1059,7 @@ std::vector<Binding> bindings;
+@@ -1055,6 +1090,9 @@ std::vector<Binding> bindings;
  int keys_input = INPUT_MODE_AUTO;                        // the key file's Input
  bool face_by_label = false;                         // the key file's Face Buttons = Label
  float dead_zone = 0.15f;                            // the key file's Dead Zone: of the sticks' travel, radial
-+float nun_dead_zone = 0.15f, pointer_speed = 1.0f;  // the [Gamepad] section's
++float nun_dead_zone = 0.15f, pointer_speed = 1.0f, remote_speed = 1.0f;
++bool pad_by_label = true;                            // the [Gamepad] section's Face Buttons
++bool pad_motion = true;  // the [Gamepad] section's
  
  const char* DEFAULT_KEYS =
      "# wiiboot's keys: each Wii Remote button, then the keys and mouse buttons that press it.\n"
-@@ -1111,15 +1116,69 @@ const char* DEFAULT_KEYS =
+@@ -1111,15 +1149,92 @@ const char* DEFAULT_KEYS =
      "Right Stick Left  =\n"
      "Right Stick Right =\n";
  
@@ -715,7 +2007,7 @@ index 8fa3ddb..67715ff 100644
 +    "# Mouse buttons: Mouse Left, Mouse Right, Mouse Middle, Mouse X1, Mouse X2; Drag Left, Drag Right,\n"
 +    "# Drag Middle: the button held and the mouse moving fast (a swing: Shake = Drag Left).\n"
 +    "# The mouse is the Remote's pointer. Walk: the stick at half its travel while held.\n"
-+    "# Fixed: Esc (the pause box), F11 and Alt+Enter (fullscreen), F12 (trace a frame's GX commands). Delete the file for the defaults.\n"
++    "# Fixed: Esc (the menu), F11 and Alt+Enter (fullscreen), F12 (trace a frame's GX commands). Delete the file for the defaults.\n"
 +    "Stick Up    = W\n"
 +    "Stick Down  = S\n"
 +    "Stick Left  = A\n"
@@ -741,10 +2033,19 @@ index 8fa3ddb..67715ff 100644
 +    "# right stick puts the pointer at the centre. The pad's buttons by place, whatever is printed on them: South,\n"
 +    "# East, West, North, Left Shoulder, Right Shoulder, Left Trigger, Right Trigger, Left Stick, Pad Up, Pad Down,\n"
 +    "# Pad Left, Pad Right, Start, Back, Guide.\n"
++    "# On a Nintendo pad South and East change places, so that its A is the Remote's A, as the screen says, and its\n"
++    "# B the Remote's B; Face Buttons = Position: they do not.\n"
++    "Face Buttons  = Label\n"
 +    "# Dead Zone: how far the sticks move before they count, of their travel. Pointer Speed: 1 crosses the\n"
 +    "# screen's width in about a second.\n"
 +    "Dead Zone     = 0.15\n"
 +    "Pointer Speed = 1\n"
++    "# Motion: a pad with a gyroscope (Switch Pro, DualShock 4, DualSense) moves the pointer as it is turned, and\n"
++    "# shakes as it is shaken; Off: it does not.\n"
++    "Motion        = On\n"
++    "# A real Wii Remote, or a pad's Motion: how fast its pointer follows the hand. At 1 a turn of 15 degrees goes from the centre to\n"
++    "# the edge. Its 1 button puts the pointer at the centre.\n"
++    "Remote Speed  = 1\n"
 +    "A     = South\n"
 +    "B     = Right Trigger, East\n"
 +    "Shake = West, Right Shoulder\n"
@@ -770,29 +2071,35 @@ index 8fa3ddb..67715ff 100644
 -bool parse_keys(const std::string& text, const std::string& path, bool remote, bool classic) {
 +// or under [Wii Remote]), the [Classic Controller] section's and the
 +// [Gamepad] section's, those that `want` names. Returns the sections the text has.
++bool menu_on = false, menu_hush = false;             // the menu is open; the buttons that closed it are still held
++MenuInput menu_in;
++void menu_start();
++void menu_update(const PadState& p);
++
++struct PadName { const char* name; int pad; };
++const PadName PAD_NAMES[] = {
++    {"South", SDL_GAMEPAD_BUTTON_SOUTH}, {"East", SDL_GAMEPAD_BUTTON_EAST}, {"West", SDL_GAMEPAD_BUTTON_WEST},
++    {"North", SDL_GAMEPAD_BUTTON_NORTH}, {"Left Shoulder", SDL_GAMEPAD_BUTTON_LEFT_SHOULDER},
++    {"Right Shoulder", SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER}, {"Left Trigger", kPadLT}, {"Right Trigger", kPadRT},
++    {"Left Stick", SDL_GAMEPAD_BUTTON_LEFT_STICK}, {"Pad Up", SDL_GAMEPAD_BUTTON_DPAD_UP},
++    {"Pad Down", SDL_GAMEPAD_BUTTON_DPAD_DOWN}, {"Pad Left", SDL_GAMEPAD_BUTTON_DPAD_LEFT},
++    {"Pad Right", SDL_GAMEPAD_BUTTON_DPAD_RIGHT}, {"Start", SDL_GAMEPAD_BUTTON_START},
++    {"Back", SDL_GAMEPAD_BUTTON_BACK}, {"Guide", SDL_GAMEPAD_BUTTON_GUIDE}};
 +enum : unsigned { SEC_REMOTE = 1, SEC_CLASSIC = 2, SEC_GAMEPAD = 4 };
 +unsigned parse_keys(const std::string& text, const std::string& path, unsigned want) {
      struct Btn { const char* name; uint32_t bits; };
      static const Btn buttons[] = {{"A", 0x0800}, {"B", 0x0400}, {"Up", 0x0008}, {"Down", 0x0004},
                                    {"Left", 0x0001}, {"Right", 0x0002}, {"Plus", 0x0010}, {"Minus", 0x1000},
-@@ -1139,7 +1198,15 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
+@@ -1139,7 +1254,7 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
      static const Btn mice[] = {{"Mouse Left", SDL_BUTTON_LMASK}, {"Mouse Right", SDL_BUTTON_RMASK},
                                 {"Mouse Middle", SDL_BUTTON_MMASK}, {"Mouse X1", SDL_BUTTON_X1MASK},
                                 {"Mouse X2", SDL_BUTTON_X2MASK}};
 -    bool in_classic = false, has_classic = false;
-+    static const struct { const char* name; int pad; } pads[] = {
-+        {"South", SDL_GAMEPAD_BUTTON_SOUTH}, {"East", SDL_GAMEPAD_BUTTON_EAST}, {"West", SDL_GAMEPAD_BUTTON_WEST},
-+        {"North", SDL_GAMEPAD_BUTTON_NORTH}, {"Left Shoulder", SDL_GAMEPAD_BUTTON_LEFT_SHOULDER},
-+        {"Right Shoulder", SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER}, {"Left Trigger", kPadLT}, {"Right Trigger", kPadRT},
-+        {"Left Stick", SDL_GAMEPAD_BUTTON_LEFT_STICK}, {"Pad Up", SDL_GAMEPAD_BUTTON_DPAD_UP},
-+        {"Pad Down", SDL_GAMEPAD_BUTTON_DPAD_DOWN}, {"Pad Left", SDL_GAMEPAD_BUTTON_DPAD_LEFT},
-+        {"Pad Right", SDL_GAMEPAD_BUTTON_DPAD_RIGHT}, {"Start", SDL_GAMEPAD_BUTTON_START},
-+        {"Back", SDL_GAMEPAD_BUTTON_BACK}, {"Guide", SDL_GAMEPAD_BUTTON_GUIDE}};
 +    unsigned section = SEC_REMOTE, has = SEC_REMOTE;
      size_t start = 0;
      for (int line = 1; start < text.size(); ++line) {
          size_t end = text.find('\n', start);
-@@ -1149,13 +1216,15 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
+@@ -1149,13 +1264,15 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
          if (l.empty() || l[0] == '#') continue;
          if (l[0] == '[') {
              std::string sec = trim(l.substr(1, l.find(']') - 1));
@@ -813,11 +2120,15 @@ index 8fa3ddb..67715ff 100644
          size_t eq = l.find('=');
          std::string lhs = eq == std::string::npos ? l : trim(l.substr(0, eq));
          std::string rest = eq == std::string::npos ? std::string() : trim(l.substr(eq + 1));
-@@ -1180,6 +1249,16 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
+@@ -1180,6 +1297,28 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
                  continue;
              }
          }
 +        if (section == SEC_GAMEPAD && eq != std::string::npos) {
++            if (SDL_strcasecmp(lhs.c_str(), "Face Buttons") == 0) {
++                pad_by_label = SDL_strcasecmp(rest.c_str(), "Position") != 0;
++                continue;
++            }
 +            if (SDL_strcasecmp(lhs.c_str(), "Dead Zone") == 0) {
 +                nun_dead_zone = std::clamp((float)std::atof(rest.c_str()), 0.0f, 0.9f);
 +                continue;
@@ -826,18 +2137,26 @@ index 8fa3ddb..67715ff 100644
 +                pointer_speed = std::clamp((float)std::atof(rest.c_str()), 0.1f, 10.0f);
 +                continue;
 +            }
++            if (SDL_strcasecmp(lhs.c_str(), "Motion") == 0) {
++                pad_motion = SDL_strcasecmp(rest.c_str(), "Off") != 0;
++                continue;
++            }
++            if (SDL_strcasecmp(lhs.c_str(), "Remote Speed") == 0) {
++                remote_speed = std::clamp((float)std::atof(rest.c_str()), 0.1f, 10.0f);
++                continue;
++            }
 +        }
          const Btn* b = nullptr;
          if (eq != std::string::npos) {
              if (in_classic) {
-@@ -1203,7 +1282,14 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
+@@ -1203,7 +1342,14 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
              std::string name = trim(rest.substr(p, q - p));
              p = q + 1;
              if (name.empty()) continue;
 -            Binding k{SDL_SCANCODE_UNKNOWN, 0, b->bits, !in_classic && b->bits == 0, false, in_classic};
 +            Binding k{SDL_SCANCODE_UNKNOWN, 0, b->bits, !in_classic && b->bits == 0, false, in_classic, -1};
 +            if (section == SEC_GAMEPAD) {
-+                for (auto& m : pads)
++                for (auto& m : PAD_NAMES)
 +                    if (SDL_strcasecmp(name.c_str(), m.name) == 0) k.pad = m.pad;
 +                if (k.pad < 0) rt_log("video: %s:%d: no gamepad button named \"%s\"", path.c_str(), line, name.c_str());
 +                else bindings.push_back(k);
@@ -846,7 +2165,7 @@ index 8fa3ddb..67715ff 100644
              for (const Btn& m : mice)
                  if (SDL_strcasecmp(name.c_str(), m.name) == 0) k.mouse = m.bits;
              static const Btn drags[] = {{"Drag Left", SDL_BUTTON_LMASK}, {"Drag Right", SDL_BUTTON_RMASK},
-@@ -1215,25 +1301,28 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
+@@ -1215,25 +1361,31 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
              bindings.push_back(k);
          }
      }
@@ -854,8 +2173,10 @@ index 8fa3ddb..67715ff 100644
 +    return has;
  }
  
++std::string key_path, key_text;                      // the key file, as it is now
  void load_keys(const std::string& path) {
      std::string text;
++    key_path = path;
 +    const char* defaults = wpad_nunchuk() ? DEFAULT_KEYS_NUNCHUK : DEFAULT_KEYS;
      if (FILE* f = std::fopen(path.c_str(), "rb")) {
          char buf[4096];
@@ -871,6 +2192,7 @@ index 8fa3ddb..67715ff 100644
              rt_log("video: wrote the default keys to %s", path.c_str());
          }
      }
++    key_text = text;
      bindings.clear();
 -    if (!parse_keys(text, path, true, true)) parse_keys(DEFAULT_KEYS, "(the default keys)", false, true);
 +    unsigned has = parse_keys(text, path, SEC_REMOTE | SEC_CLASSIC | SEC_GAMEPAD);
@@ -879,7 +2201,69 @@ index 8fa3ddb..67715ff 100644
  }
  
  // ---- gamepads, as Classic Controllers ----------------------------------------------------------
-@@ -1272,7 +1361,7 @@ float axis(SDL_Gamepad* g, SDL_GamepadAxis a) { return std::clamp(SDL_GetGamepad
+@@ -1242,9 +1394,49 @@ void load_keys(const std::string& path) {
+ // the keyboard's alone).
+ SDL_Gamepad* chan_pad[4] = {};
+ std::atomic<bool> rumble_want[4];
++bool real_remote = false;                            // a real Wii Remote is looked for (wiimote.h)
+ int input_mode() { return opt.input >= 0 ? opt.input : keys_input; }
+ 
++// The first pad's gyroscope and accelerometer (SDL's axes: right, up, towards
++// the player; radians and metres a second), for a game of the Remote: where it
++// has turned since it was last asked, in degrees, and whether it is shaken.
++struct PadMotion {
++    float up[3] = {0, 1, 0}, bias[3] = {}, mean[3] = {}, right = 0, down = 0;
++    int still = 0;
++    Uint64 last = 0;
++    Clock::time_point shaken{};
++} pad_moved;
++void pad_sensor(const SDL_GamepadSensorEvent& e) {
++    if (!chan_pad[0] || SDL_GetGamepadID(chan_pad[0]) != e.which) return;
++    PadMotion& m = pad_moved;
++    if (e.sensor == SDL_SENSOR_ACCEL) {
++        float g = std::hypot(e.data[0], e.data[1], e.data[2]) / SDL_STANDARD_GRAVITY;
++        if (std::fabs(g - 1) > 1.2f) m.shaken = Clock::now();
++        if (std::fabs(g - 1) > 0.1f) return;
++        float n = 0;
++        for (int i = 0; i < 3; ++i) { m.up[i] += (e.data[i] / SDL_STANDARD_GRAVITY - m.up[i]) * 0.02f; n += m.up[i] * m.up[i]; }
++        if (n > 0.01f) for (float& x : m.up) x /= std::sqrt(n);
++        return;
++    }
++    if (e.sensor != SDL_SENSOR_GYRO) return;
++    float w[3], off = 0, dt = m.last && e.sensor_timestamp > m.last ? (float)(e.sensor_timestamp - m.last) * 1e-9f : 0;
++    m.last = e.sensor_timestamp;
++    for (int i = 0; i < 3; ++i) { w[i] = e.data[i] * 57.29578f; off = std::max(off, std::fabs(w[i] - m.mean[i])); }
++    // at rest for a while: what it reads then is its zero
++    if (off > 1.5f || std::hypot(w[0], w[1], w[2]) > 8) { m.still = 0; std::copy(w, w + 3, m.mean); }
++    else if (++m.still, true) {
++        for (int i = 0; i < 3; ++i) m.mean[i] += (w[i] - m.mean[i]) / (float)std::min(m.still + 1, 200);
++        if (m.still > 200) for (int i = 0; i < 3; ++i) m.bias[i] += (m.mean[i] - m.bias[i]) * 0.02f;
++    }
++    if (!(dt > 0 && dt < 0.2f)) return;
++    for (int i = 0; i < 3; ++i) w[i] -= m.bias[i];
++    float left = w[0] * m.up[0] + w[1] * m.up[1] + w[2] * m.up[2];   // about the vertical, however it is held
++    m.right -= left * dt;
++    m.down -= w[0] * dt;
++}
++
+ void pad_added(SDL_JoystickID id) {
++    if (std::getenv("WIIKIT_VPAD") && !SDL_IsJoystickVirtual(id)) return;   // a scripted run: the real ones are someone's
+     for (SDL_Gamepad* g : chan_pad)
+         if (g && SDL_GetGamepadID(g) == id) return;
+     int first = input_mode() == INPUT_MODE_KEYBOARD ? 1 : 0, chan = -1;
+@@ -1254,6 +1446,11 @@ void pad_added(SDL_JoystickID id) {
+     SDL_Gamepad* g = SDL_OpenGamepad(id);
+     if (!g) { rt_log("video: pad %s: %s", SDL_GetGamepadNameForID(id), SDL_GetError()); return; }
+     chan_pad[chan] = g;
++    if (chan == 0 && wpad_nunchuk() && pad_motion && SDL_GamepadHasSensor(g, SDL_SENSOR_GYRO)) {
++        pad_moved = {};
++        SDL_SetGamepadSensorEnabled(g, SDL_SENSOR_ACCEL, true);
++        if (SDL_SetGamepadSensorEnabled(g, SDL_SENSOR_GYRO, true)) rt_log("video: its gyroscope moves the pointer");
++    }
+     rt_log("video: pad \"%s\" (%s) on channel %d%s", SDL_GetGamepadName(g),
+            SDL_GetGamepadStringForType(SDL_GetGamepadType(g)), chan + 1,
+            chan == 0 && input_mode() == INPUT_MODE_AUTO ? ", with the keyboard and the mouse" : "");
+@@ -1272,7 +1469,7 @@ float axis(SDL_Gamepad* g, SDL_GamepadAxis a) { return std::clamp(SDL_GetGamepad
  
  // a stick through the dead zone (radial, the rest of the travel rescaled to
  // 0..1), y up
@@ -888,7 +2272,7 @@ index 8fa3ddb..67715ff 100644
      x = axis(g, ax);
      y = -axis(g, ay);
      float m = std::hypot(x, y);
-@@ -1314,8 +1403,8 @@ ClassicState classic_from_pad(SDL_Gamepad* g) {
+@@ -1314,8 +1511,8 @@ ClassicState classic_from_pad(SDL_Gamepad* g) {
      if (axis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.5f) s.buttons |= CL_ZR;
      s.lt = s.buttons & CL_L ? 1.0f : 0.0f;
      s.rt = s.buttons & CL_R ? 1.0f : 0.0f;
@@ -899,7 +2283,15 @@ index 8fa3ddb..67715ff 100644
      return s;
  }
  
-@@ -1348,12 +1437,92 @@ void update_rumble() {
+@@ -1337,6 +1534,7 @@ void update_rumble() {
+     static Clock::time_point renewed[4];
+     auto now = Clock::now();
+     for (int i = 0; i < 4; ++i) {
++        if (i == 0 && real_remote) wiimote_rumble(rumble_want[0].load());
+         bool want = rumble_want[i].load() && chan_pad[i];
+         if (want && (!on[i] || now - renewed[i] > std::chrono::milliseconds(500))) {
+             SDL_RumbleGamepad(chan_pad[i], 0x6000, 0xA000, 1000);
+@@ -1348,12 +1546,97 @@ void update_rumble() {
      }
  }
  
@@ -977,6 +2369,11 @@ index 8fa3ddb..67715ff 100644
 +bool pad_button(SDL_Gamepad* g, int b) {
 +    if (b == kPadLT) return axis(g, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 0.35f;
 +    if (b == kPadRT) return axis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.35f;
++    // Nintendo's pads have A where Xbox's have B. What the game shows on the
++    // screen is the Remote's A and B: there, South and East change places.
++    if ((b == SDL_GAMEPAD_BUTTON_SOUTH || b == SDL_GAMEPAD_BUTTON_EAST) && pad_by_label &&
++        SDL_GetGamepadButtonLabel(g, SDL_GAMEPAD_BUTTON_EAST) == SDL_GAMEPAD_BUTTON_LABEL_A)
++        b = b == SDL_GAMEPAD_BUTTON_SOUTH ? SDL_GAMEPAD_BUTTON_EAST : SDL_GAMEPAD_BUTTON_SOUTH;
 +    return SDL_GetGamepadButton(g, (SDL_GamepadButton)b);
 +}
 +
@@ -992,7 +2389,7 @@ index 8fa3ddb..67715ff 100644
      // the mouse's speed, in window heights a second over the last 40 ms or so;
      // a drag counts from kDragSpeed, and lasts kDragHold after it slows
      // down, so that a quick flick still gives the game a few samples
-@@ -1377,11 +1546,18 @@ void update_pad() {
+@@ -1377,11 +1660,18 @@ void update_pad() {
      }
      bool dragging = Clock::now() < drag_until;
      uint32_t cl = 0;                                          // the Classic's buttons and stick directions from keys
@@ -1012,7 +2409,7 @@ index 8fa3ddb..67715ff 100644
          p.buttons |= k.bits;
          if (k.shake) p.shake = true;
          if (k.bits & kRaisePlus) p.tilt = 1;
-@@ -1396,9 +1572,17 @@ void update_pad() {
+@@ -1396,9 +1686,21 @@ void update_pad() {
          if (p.buttons & kWalk) { p.sx *= 0.5f; p.sy *= 0.5f; }
      }
      p.buttons &= ~(kRaisePlus | kRaiseMinus | kWalk | (kStick * 0xF));
@@ -1024,6 +2421,10 @@ index 8fa3ddb..67715ff 100644
 +        nun_pressed |= x != 0 || y != 0;
 +        stick(nun, SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, rx, ry, nun_dead_zone);
 +    }
++    // a pad's own motion (pad_sensor), while the window has the focus
++    float turn_x = std::exchange(pad_moved.right, 0.0f), turn_y = std::exchange(pad_moved.down, 0.0f);
++    if (!nun || SDL_GetKeyboardFocus() != win) turn_x = turn_y = 0;
++    else if (Clock::now() - pad_moved.shaken < std::chrono::milliseconds(150)) p.shake = true;
      int ww = 0, wh = 0;
      SDL_GetWindowSize(win, &ww, &wh);                        // mouse coordinates are in window units
 -    if (ww > 0 && wh > 0 && (SDL_GetWindowFlags(win) & SDL_WINDOW_MOUSE_FOCUS)) {
@@ -1031,7 +2432,7 @@ index 8fa3ddb..67715ff 100644
          // -1..1 spans the picture as present() shows it, so that the game's
          // cursor lands under the mouse
          Rect r = picture_rect((float)ww, (float)wh);
-@@ -1406,6 +1590,37 @@ void update_pad() {
+@@ -1406,6 +1708,71 @@ void update_pad() {
          p.y = (my - r.y) / r.h * 2 - 1;
          p.pointer = p.x >= -1 && p.x <= 1 && p.y >= -1 && p.y <= 1;
      }
@@ -1051,7 +2452,7 @@ index 8fa3ddb..67715ff 100644
 +        bool moved = std::hypot(mx - mx0, my - my0) > 3;
 +        if (!nun || (moved && p.pointer)) ours = false;
 +        if (moved || !ours) { mx0 = mx; my0 = my; }
-+        if (nun && !ours && (rx || ry || center || (nun_pressed && !p.pointer))) {
++        if (nun && !ours && (rx || ry || center || std::hypot(turn_x, turn_y) > 0.5f || (nun_pressed && !p.pointer))) {
 +            ours = true;
 +            if (p.pointer) { x = p.x; y = p.y; }
 +        }
@@ -1062,14 +2463,48 @@ index 8fa3ddb..67715ff 100644
 +            float shape = wh > 0 ? picture_rect((float)ww, (float)wh).w / picture_rect((float)ww, (float)wh).h : 1.0f;
 +            x = std::clamp(x + rx * m, -1.0f, 1.0f);
 +            y = std::clamp(y - ry * m * shape, -1.0f, 1.0f);
++            x = std::clamp(x + turn_x / 15.0f * remote_speed, -1.0f, 1.0f);
++            y = std::clamp(y + turn_y / 15.0f * remote_speed * shape, -1.0f, 1.0f);
 +            if (center) x = y = 0;
 +            p.x = x; p.y = y; p.pointer = true;
 +        }
 +    }
++    // a real Remote: its buttons and its Nunchuk's, while the window has the
++    // focus, as the pads'. Its gyroscopes move the pointer, the Remote's
++    // until the mouse moves; its 1 button, or a turn past the edge and back,
++    // brings the hand and the screen together again
++    if (real_remote) {
++        static bool ours = false, had = false;
++        static float x = 0, y = 0, mx0 = mx, my0 = my;
++        static Clock::time_point mouse_at{};
++        WiimoteState w = wiimote_state();
++        float right = 0, down = 0;
++        wiimote_take_motion(right, down);
++        if (std::hypot(mx - mx0, my - my0) > 3) { mx0 = mx; my0 = my; if (p.pointer) mouse_at = Clock::now(); }
++        if (nun && (nun_pressed || rx || ry)) mouse_at = Clock::now();   // the pad is being played
++        bool now_on = w.connected && SDL_GetKeyboardFocus() == win;
++        if (now_on) {
++            p.real = true;
++            p.buttons |= w.buttons & ~(w.gyro ? 0x0200u : 0u);
++            if (std::hypot(w.sx, w.sy) > std::hypot(p.sx, p.sy)) { p.sx = w.sx; p.sy = w.sy; }
++            float turn = std::hypot(right, down);
++            if (!had) { ours = true; x = y = 0; }
++            if (Clock::now() - mouse_at < std::chrono::milliseconds(500)) ours = false;
++            else if (!ours && (turn > 0.5f || w.buttons)) { ours = true; if (p.pointer) { x = p.x; y = p.y; } }
++            if (ours && w.gyro) {
++                Rect r = picture_rect((float)std::max(ww, 1), (float)std::max(wh, 1));
++                x = std::clamp(x + right / 15.0f * remote_speed, -1.0f, 1.0f);
++                y = std::clamp(y + down / 15.0f * remote_speed * (r.h > 0 ? r.w / r.h : 1.0f), -1.0f, 1.0f);
++                if (w.buttons & 0x0200) x = y = 0;
++                p.x = x; p.y = y; p.pointer = true;
++            }
++        }
++        had = now_on;
++    }
      // over the picture the game draws its own cursor, as on the Wii
      static bool hidden = false;
      if (p.pointer != hidden) {
-@@ -1413,8 +1628,9 @@ void update_pad() {
+@@ -1413,8 +1780,9 @@ void update_pad() {
          if (hidden) SDL_HideCursor(); else SDL_ShowCursor();
      }
      // WIIKIT_PAD="45:A 50.5:@0.2,-0.1 51:A": at each time (seconds from
@@ -1081,7 +2516,7 @@ index 8fa3ddb..67715ff 100644
      static const char* script = std::getenv("WIIKIT_PAD");
      uint32_t scripted = 0;
      static const Clock::time_point t0 = Clock::now();
-@@ -1431,11 +1647,15 @@ void update_pad() {
+@@ -1431,11 +1799,15 @@ void update_pad() {
                  float x = std::strtof(q + 1, &e), y = std::strtof(e + 1, &e);
                  if (t >= at) { sx = x; sy = y; spointer = true; }
                  q = e;
@@ -1099,7 +2534,7 @@ index 8fa3ddb..67715ff 100644
                      const char* n = std::strchr(names, *q);
                      if (n && t >= at && t < at + 0.15) scripted |= bits[n - names];
                      if (*q == 'X' && t >= at && t < at + 0.15) p.shake = true;
-@@ -1443,7 +1663,7 @@ void update_pad() {
+@@ -1443,7 +1815,7 @@ void update_pad() {
              }
              while (*q == ' ') ++q;
          }
@@ -1108,19 +2543,1217 @@ index 8fa3ddb..67715ff 100644
      }
      p.buttons |= scripted;
      // the Classic Controllers: channel 1 the keys, the mouse's buttons and
-@@ -1698,6 +1918,7 @@ void video_retrace() {
+@@ -1473,16 +1845,374 @@ void update_pad() {
+     for (int i = 0; i < 4; ++i)
+         if (chan_pad[i] && !(i == 0 && mode == INPUT_MODE_KEYBOARD)) merge(c[i], classic_from_pad(chan_pad[i]));
+     update_rumble();
++    // the menu: Start and Back (Plus and Minus on a Remote) held for a second open it, or a pad's
++    // guide button when no binding has it; meanwhile, and until its last press ends, the game has no input
++    {
++        static Uint64 since = 0;
++        static bool guide = false;
++        bool both = (p.buttons & 0x1010) == 0x1010, g = nun && SDL_GetGamepadButton(nun, SDL_GAMEPAD_BUTTON_GUIDE);
++        bool bound = std::any_of(bindings.begin(), bindings.end(), [](const Binding& k) { return k.pad == SDL_GAMEPAD_BUTTON_GUIDE && !k.classic; });
++        if (!both) since = 0;
++        else if (!since) since = SDL_GetTicks();
++        if (!menu_on && menu_ready() && wpad_nunchuk() && ((both && SDL_GetTicks() - since > 1000) || (g && !guide && !bound))) menu_start();
++        else if (menu_on && g && !guide && menu_capture() < 0) menu_in.back = true;
++        guide = g;
++        if (menu_on) menu_update(p);
++        if (menu_hush && !menu_on && !p.buttons && !p.shake) menu_hush = false;
++        if (menu_on || menu_hush) {
++            PadState none;
++            none.x = p.x; none.y = p.y; none.pointer = p.pointer && !menu_on; none.real = p.real;
++            p = none;
++            for (ClassicState& k : c) { bool on = k.connected; k = {}; k.connected = on; }
++        }
++    }
+     std::lock_guard<std::mutex> lk(pad_mx);
+     pad = p;
+     for (int i = 0; i < 4; ++i) classic[i] = c[i];
+ }
+ 
++// ---- the menu (menu.h) -----------------------------------------------------------------------
++// The key file's lines, read and changed in place: the comments stay.
++int menu_choice = 0;                                 // 1: quit, 2: restart
++// the line "name = ..." of a section: where its value starts and ends; npos: none
++std::pair<size_t, size_t> key_line(const std::string& text, int section, const std::string& name, size_t* section_end = nullptr) {
++    int now = MENU_KEYS;
++    size_t last = std::string::npos;
++    for (size_t p = 0; p < text.size();) {
++        size_t e = text.find('\n', p);
++        if (e == std::string::npos) e = text.size();
++        std::string l = trim(text.substr(p, e - p));
++        if (!l.empty() && l[0] == '[') now = SDL_strncasecmp(l.c_str(), "[Gamepad", 8) == 0 ? MENU_PAD : SDL_strncasecmp(l.c_str(), "[Wii", 4) == 0 || SDL_strncasecmp(l.c_str(), "[Remote", 7) == 0 ? MENU_KEYS : -1;
++        else if (now == section) {
++            size_t eq = l.empty() || l[0] == '#' ? std::string::npos : text.find('=', p);
++            if (eq != std::string::npos && eq < e && SDL_strcasecmp(trim(text.substr(p, eq - p)).c_str(), name.c_str()) == 0) return {eq + 1, e};
++            if (!l.empty()) last = std::min(e + 1, text.size());
++        }
++        p = e + 1;
++    }
++    if (section_end) *section_end = last;
++    return {std::string::npos, 0};
++}
++std::vector<std::string> key_get(int section, const std::string& name) {
++    const std::string* t = &key_text;
++    static const std::string defaults = DEFAULT_KEYS_NUNCHUK;
++    auto at = key_line(*t, section, name);
++    if (at.first == std::string::npos) { t = &defaults; at = key_line(*t, section, name); }
++    std::vector<std::string> v;
++    if (at.first == std::string::npos) return v;
++    std::string l = t->substr(at.first, at.second - at.first);
++    for (size_t p = 0; p <= l.size();) {
++        size_t q = std::min(l.find(',', p), l.size());
++        std::string k = trim(l.substr(p, q - p));
++        if (!k.empty()) v.push_back(k);
++        p = q + 1;
++    }
++    return v;
++}
++void key_store(const std::string& text) {
++    if (FILE* f = std::fopen(key_path.c_str(), "wb")) {
++        std::fwrite(text.data(), 1, text.size(), f);
++        std::fclose(f);
++    } else rt_log("video: cannot write %s", key_path.c_str());
++    load_keys(key_path);
++}
++void key_set(int section, const std::string& name, const std::vector<std::string>& v) {
++    std::string t = key_text, l;
++    for (auto& k : v) l += (l.empty() ? " " : ", ") + k;
++    size_t end = std::string::npos;
++    auto at = key_line(t, section, name, &end);
++    if (at.first != std::string::npos) t.replace(at.first, at.second - at.first, l);
++    else if (end != std::string::npos) t.insert(end, (end && t[end - 1] != '\n' ? "\n" : "") + name + " =" + l + "\n");
++    else t += (section == MENU_PAD ? "\n[Gamepad]\n" : "\n[Wii Remote]\n") + name + " =" + l + "\n";
++    key_store(t);
++}
++bool menu_portuguese() {
++    if (!g_settings.ui.empty()) return g_settings.ui == "pt";
++    int n = 0;
++    SDL_Locale** l = SDL_GetPreferredLocales(&n);
++    bool pt = l && n > 0 && l[0]->language && !std::strcmp(l[0]->language, "pt");
++    SDL_free(l);
++    return pt;
++}
++// what is printed on a pad's button, or the key's name, for people
++std::string key_label(int section, const std::string& k) {
++    if (section == MENU_KEYS) {
++        static const char* pt[][2] = {{"Space", "Espaço"}, {"Return", "Enter"}, {"Keypad Enter", "Enter (num.)"}, {"Left Shift", "Shift esq."}, {"Right Shift", "Shift dir."},
++                                      {"Left Ctrl", "Ctrl esq."}, {"Right Ctrl", "Ctrl dir."}, {"Left Alt", "Alt esq."}, {"Right Alt", "Alt dir."}, {"Up", "Seta cima"},
++                                      {"Down", "Seta baixo"}, {"Left", "Seta esquerda"}, {"Right", "Seta direita"}, {"Mouse Left", "Mouse esquerdo"},
++                                      {"Mouse Right", "Mouse direito"}, {"Mouse Middle", "Mouse meio"}};
++        if (menu_portuguese()) for (auto& p : pt) if (k == p[0]) return p[1];
++        return k;
++    }
++    SDL_Gamepad* g = chan_pad[0];
++    SDL_GamepadType t = g ? SDL_GetGamepadType(g) : SDL_GAMEPAD_TYPE_UNKNOWN;
++    bool nintendo = t >= SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO && t <= SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR;
++    bool sony = t == SDL_GAMEPAD_TYPE_PS3 || t == SDL_GAMEPAD_TYPE_PS4 || t == SDL_GAMEPAD_TYPE_PS5;
++    const bool pt = menu_portuguese();
++    for (auto& p : PAD_NAMES) {
++        if (k != p.name) continue;
++        if (p.pad == kPadLT) return nintendo ? "ZL" : sony ? "L2" : "LT";
++        if (p.pad == kPadRT) return nintendo ? "ZR" : sony ? "R2" : "RT";
++        switch (p.pad) {
++        case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: return nintendo ? "L" : sony ? "L1" : "LB";
++        case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: return nintendo ? "R" : sony ? "R1" : "RB";
++        case SDL_GAMEPAD_BUTTON_START: return nintendo ? "+" : sony ? "Options" : "Start";
++        case SDL_GAMEPAD_BUTTON_BACK: return nintendo ? "-" : sony ? "Share" : "Back";
++        case SDL_GAMEPAD_BUTTON_LEFT_STICK: return pt ? "Clique anal. esq." : "Left stick click";
++        case SDL_GAMEPAD_BUTTON_DPAD_UP: return pt ? "Direcional cima" : "D-pad up";
++        case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return pt ? "Direcional baixo" : "D-pad down";
++        case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return pt ? "Direcional esq." : "D-pad left";
++        case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return pt ? "Direcional dir." : "D-pad right";
++        default: break;
++        }
++        if (!g || p.pad > SDL_GAMEPAD_BUTTON_NORTH) return k;
++        int b = p.pad;
++        if (nintendo && pad_by_label && (b == SDL_GAMEPAD_BUTTON_SOUTH || b == SDL_GAMEPAD_BUTTON_EAST))
++            b = b == SDL_GAMEPAD_BUTTON_SOUTH ? SDL_GAMEPAD_BUTTON_EAST : SDL_GAMEPAD_BUTTON_SOUTH;
++        switch (SDL_GetGamepadButtonLabel(g, (SDL_GamepadButton)b)) {
++        case SDL_GAMEPAD_BUTTON_LABEL_A: return "A";
++        case SDL_GAMEPAD_BUTTON_LABEL_B: return "B";
++        case SDL_GAMEPAD_BUTTON_LABEL_X: return "X";
++        case SDL_GAMEPAD_BUTTON_LABEL_Y: return "Y";
++        case SDL_GAMEPAD_BUTTON_LABEL_CROSS: return pt ? "Xis" : "Cross";
++        case SDL_GAMEPAD_BUTTON_LABEL_CIRCLE: return pt ? "Círculo" : "Circle";
++        case SDL_GAMEPAD_BUTTON_LABEL_SQUARE: return pt ? "Quadrado" : "Square";
++        case SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE: return pt ? "Triângulo" : "Triangle";
++        default: return k;
++        }
++    }
++    return k;
++}
++void* window_handle() { return SDL_GetPointerProperty(SDL_GetWindowProperties(win), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr); }
++HdrDisplay hdr_now;                                  // the display's, asked again now and then
++// WIIKIT_HDR_TEST: as if the display were in HDR, 600 nits with white at 200; with --dump, what
++// goes out is written too (hdr_N.png: gamma 2.2, full scale at the peak) and measured in the log
++const bool hdr_test = std::getenv("WIIKIT_HDR_TEST") != nullptr;
++HdrDisplay hdr_ask(bool fresh) { return hdr_test ? HdrDisplay{true, 600, 200} : hdr_display(window_handle(), fresh); }
++void menu_apply();
++void menu_start() {
++    if (menu_on) return;
++    MenuHost h;
++    h.get = key_get;
++    h.set = key_set;
++    h.label = key_label;
++    h.reset_keys = [] { key_store(DEFAULT_KEYS_NUNCHUK); };
++    h.apply = menu_apply;
++    h.devices = [] {
++        std::string s;
++        if (real_remote && wiimote_state().connected) s = "Wii Remote";
++        if (chan_pad[0]) s += (s.empty() ? "" : "  +  ") + std::string(SDL_GetGamepadName(chan_pad[0]) ? SDL_GetGamepadName(chan_pad[0]) : "Gamepad");
++        return s.empty() ? std::string(menu_portuguese() ? "Nenhum controle conectado" : "No controller connected") : s;
++    };
++    h.can_wide = video_can_wide;
++    h.refresh = [](MenuHost& m) {
++        hdr_now = hdr_ask(true);
++        m.hdr_on = hdr_now.on; m.hdr_peak = hdr_now.peak; m.hdr_white = hdr_now.white;
++    };
++    menu_open(h);
++    menu_on = true;
++    audio_hold(true);
++    menu_in = {};
++    if (real_remote) wiimote_rumble(false);
++}
++// The menu's input: always the same keys and buttons, whatever is bound.
++void menu_update(const PadState& p) {
++    static bool held[4] = {}, had_ok = true, had_back = true;
++    static Uint64 next = 0;
++    static float px = 0, py = 0;
++    SDL_Gamepad* g = chan_pad[0];
++    uint32_t w = real_remote ? wiimote_state().buttons : 0;
++    float lx = 0, ly = 0;
++    if (g) stick(g, SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, lx, ly, 0.5f);
++    auto b = [&](int i) { return g && pad_button(g, i); };
++    if (menu_capture() >= 0) { had_ok = had_back = true; return; }
++    bool ok = b(SDL_GAMEPAD_BUTTON_SOUTH) || (w & 0x0800), back = b(SDL_GAMEPAD_BUTTON_EAST) || (w & 0x0400);
++    // the Remote's A is on what it points at
++    if (ok && !had_ok) { if (w & 0x0800) menu_in.click = true; else menu_in.ok = true; }
++    if (back && !had_back) menu_in.back = true;
++    had_ok = ok; had_back = back;
++    const bool* ks = SDL_GetKeyboardState(nullptr);
++    static const bool no_keys = std::getenv("WIIKIT_VPAD") != nullptr;
++    auto key = [&](SDL_Scancode k) { return !no_keys && ks[k]; };
++    bool now[4] = {key(SDL_SCANCODE_UP) || b(SDL_GAMEPAD_BUTTON_DPAD_UP) || (w & 0x0008) || ly > 0.3f,
++                   key(SDL_SCANCODE_DOWN) || b(SDL_GAMEPAD_BUTTON_DPAD_DOWN) || (w & 0x0004) || ly < -0.3f,
++                   key(SDL_SCANCODE_LEFT) || b(SDL_GAMEPAD_BUTTON_DPAD_LEFT) || (w & 0x0001) || lx < -0.3f,
++                   key(SDL_SCANCODE_RIGHT) || b(SDL_GAMEPAD_BUTTON_DPAD_RIGHT) || (w & 0x0002) || lx > 0.3f};
++    Uint64 t = SDL_GetTicks();
++    for (int i = 0; i < 4; ++i) {
++        bool step = now[i] && (!held[i] || t >= next);
++        if (step) {
++            next = t + (held[i] ? 110 : 420);
++            (i < 2 ? menu_in.dy : menu_in.dx) = i % 2 ? 1 : -1;
++        }
++        held[i] = now[i];
++    }
++    int ww = 0, wh = 0;
++    SDL_GetWindowSizeInPixels(win, &ww, &wh);
++    Rect r = picture_rect((float)ww, (float)wh);
++    float x = 0, y = 0, mx = 0, my = 0;
++    static const bool no_mouse = std::getenv("WIIKIT_VPAD") != nullptr;
++    bool mouse = !no_mouse && (SDL_GetWindowFlags(win) & SDL_WINDOW_MOUSE_FOCUS);
++    static float mx0 = 0, my0 = 0;
++    static bool by_mouse = true;
++    SDL_GetMouseState(&mx, &my);
++    if (mouse && std::hypot(mx - mx0, my - my0) > 1) by_mouse = true;
++    mx0 = mx; my0 = my;
++    if (p.pointer) { x = r.x + (p.x + 1) / 2 * r.w; y = r.y + (p.y + 1) / 2 * r.h; }
++    float d = SDL_GetWindowPixelDensity(win);
++    if (p.pointer && (!mouse || std::hypot(x - mx * d, y - my * d) > 3)) by_mouse = false;
++    if (by_mouse && mouse) { x = mx * d; y = my * d; }
++    menu_in.pointer = (by_mouse && mouse) || p.pointer;
++    menu_in.moved = menu_in.pointer && std::hypot(x - px, y - py) > 1;
++    menu_in.x = px = x; menu_in.y = py = y;
++}
++// An event while the menu is open; the new key, when it asks for one.
++void menu_event(const SDL_Event& e) {
++    int want = menu_capture();
++    if (want >= 0) {
++        std::string k;
++        if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
++            if (e.key.scancode == SDL_SCANCODE_ESCAPE) return;
++            if (want == MENU_KEYS) k = SDL_GetScancodeName(e.key.scancode);
++        }
++        if (want == MENU_KEYS && e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
++            static const char* names[] = {"", "Mouse Left", "Mouse Middle", "Mouse Right", "Mouse X1", "Mouse X2"};
++            if (e.button.button < 6) k = names[e.button.button];
++        }
++        if (want == MENU_PAD && chan_pad[0]) {
++            if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.gbutton.which == SDL_GetGamepadID(chan_pad[0]))
++                for (auto& p : PAD_NAMES) if (p.pad < kPadLT && pad_button(chan_pad[0], p.pad) && p.pad != SDL_GAMEPAD_BUTTON_GUIDE) k = p.name;
++            if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && e.gaxis.value > 16000) {
++                if (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER) k = "Left Trigger";
++                if (e.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) k = "Right Trigger";
++            }
++        }
++        if (!k.empty()) menu_in.captured = k;
++        return;
++    }
++    if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
++        if ((e.key.scancode == SDL_SCANCODE_RETURN || e.key.scancode == SDL_SCANCODE_KP_ENTER || e.key.scancode == SDL_SCANCODE_SPACE) && !(e.key.mod & SDL_KMOD_ALT)) menu_in.ok = true;
++        if (e.key.scancode == SDL_SCANCODE_ESCAPE || e.key.scancode == SDL_SCANCODE_BACKSPACE) menu_in.back = true;
++    }
++    if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT) menu_in.click = true;
++    if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_RIGHT) menu_in.back = true;
++    if (e.type == SDL_EVENT_MOUSE_WHEEL) menu_in.wheel += e.wheel.y;
++}
++
++// ---- the picture, to the screen ------------------------------------------------------------------
++// HDR from a game made for a 100 nit TV: plain white where Windows has it, and
++// above it only what is small and bright, the lights; a white page or a bright
++// sky, whose surroundings are as bright, stays where it was.
++const char* HDR_FS = R"(#version 450 core
++layout(binding = 0) uniform sampler2D screen;
++uniform ivec4 u_hdr;    // the screen's size; white and peak, in nits
++uniform int u_gain;     // percent
++uniform ivec4 u_pic;    // the picture in it: the black beside it says nothing of its light
++out vec4 o;
++vec3 at(vec2 uv) { return texture(screen, uv).rgb; }
++void main() {
++    vec2 size = vec2(u_hdr.xy), uv = vec2(gl_FragCoord.x, gl_FragCoord.y) / size;
++    uv.y = 1.0 - uv.y;                                      // Direct3D's first row is the top one
++    vec3 c = at(uv), l = pow(c, vec3(2.2));
++    float lod = log2(size.y / 18.0);
++    vec2 s = exp2(lod) / size;
++    vec2 lo = vec2(u_pic.xy) / size + s, hi = vec2(u_pic.xy + u_pic.zw) / size - s;
++    vec3 m = textureLod(screen, clamp(uv, lo, hi), lod).rgb * 2.0;      // its surroundings
++    for (int i = 0; i < 4; ++i) m += textureLod(screen, clamp(uv + s * 0.75 * vec2((i & 1) * 2 - 1, (i & 2) - 1), lo, hi), lod).rgb;
++    m /= 6.0;
++    float top = max(c.r, max(c.g, c.b)), around = max(m.r, max(m.g, m.b));
++    float light = smoothstep(0.62, 1.0, top) * (1.0 - smoothstep(0.45, 0.92, around));
++    float white = float(u_hdr.z), room = max(float(u_hdr.w) / white, 1.0);
++    o = vec4(l * mix(1.0, room, light * float(u_gain) / 100.0) * white / 80.0, 1.0);
++}
++)";
++GLuint hdr_prog = 0, screen_tex = 0, screen_fbo = 0, hdr_fbo = 0;
++int screen_w = 0, screen_h = 0;
++bool hdr_wanted() {
++    static Uint64 next = 0;
++    if (!g_settings.hdr) return false;
++    if (SDL_GetTicks() >= next) {                           // the window may move, and Windows' HDR go on and off
++        next = SDL_GetTicks() + 2000;
++        HdrDisplay was = hdr_now;
++        hdr_now = hdr_ask(false);
++        if (hdr_now.on != was.on || !was.peak) rt_log("video: the display is %sin HDR, up to %.0f nits, SDR white at %.0f", hdr_now.on ? "" : "not ", hdr_now.peak, hdr_now.white);
++    }
++    return hdr_now.on && hdr_open(window_handle());
++}
++void hdr_show(int w, int h) {                               // screen_tex, w x h
++    if (!hdr_prog) {
++        hdr_prog = link(FULLSCREEN_VS, HDR_FS);
++        if (!hdr_prog) rt_die("video: the HDR program does not build");
++        glCreateFramebuffers(1, &hdr_fbo);
++    }
++    static auto mips = (PFNGLGENERATETEXTUREMIPMAPPROC)SDL_GL_GetProcAddress("glGenerateTextureMipmap");
++    if (mips) mips(screen_tex);
++    GLuint out = hdr_begin(w, h);
++    if (!out) { glBlitNamedFramebuffer(screen_fbo, 0, 0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST); return; }
++    glNamedFramebufferTexture(hdr_fbo, GL_COLOR_ATTACHMENT0, out, 0);
++    glBindFramebuffer(GL_FRAMEBUFFER, hdr_fbo);
++    glViewport(0, 0, w, h);
++    glDisable(GL_BLEND); glDisable(GL_COLOR_LOGIC_OP); glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_SCISSOR_TEST);
++    glColorMask(1, 1, 1, 1);
++    int white = g_settings.hdr_white ? g_settings.hdr_white : hdr_now.white > 0 ? (int)hdr_now.white : 200;
++    int peak = g_settings.hdr_peak ? g_settings.hdr_peak : hdr_now.peak > 0 ? (int)hdr_now.peak : 600;
++    static const GLint l_hdr = glGetUniformLocation(hdr_prog, "u_hdr"), l_gain = glGetUniformLocation(hdr_prog, "u_gain");
++    glProgramUniform4i(hdr_prog, l_hdr, w, h, white, peak);
++    glProgramUniform1i(hdr_prog, l_gain, menu_on ? 0 : g_settings.hdr_gain);
++    static const GLint l_pic = glGetUniformLocation(hdr_prog, "u_pic");
++    Rect r = picture_rect((float)w, (float)h);
++    glProgramUniform4i(hdr_prog, l_pic, (int)r.x, (int)r.y, (int)r.w, (int)r.h);
++    glUseProgram(hdr_prog);
++    glBindTextureUnit(0, screen_tex);
++    glBindSampler(0, 0);
++    glBindVertexArray(empty_vao);
++    glDrawArrays(GL_TRIANGLES, 0, 3);
++    if (hdr_test && opt.dump_dir && cnt.presents % (uint64_t)opt.dump_every == 0) {
++        std::vector<float> px((size_t)w * h * 4);
++        std::vector<uint8_t> png(px.size());
++        glReadPixels(0, 0, w, h, GL_RGBA, GL_FLOAT, px.data());
++        float most = 0;
++        size_t above = 0;
++        for (size_t i = 0; i < px.size(); i += 4) {
++            float t = std::max({px[i], px[i + 1], px[i + 2]}) * 80;
++            most = std::max(most, t);
++            above += t > (float)white + 1;
++            for (int k = 0; k < 3; ++k) png[i + k] = (uint8_t)std::lround(255 * std::pow(std::clamp(px[i + k] * 80 / (float)peak, 0.0f, 1.0f), 1 / 2.2f));
++            png[i + 3] = 255;
++        }
++        char name[64];
++        std::snprintf(name, sizeof name, "/hdr_%06llu.png", (unsigned long long)cnt.presents);
++        write_png(std::string(opt.dump_dir) + name, w, h, png.data());
++        rt_log("video: hdr %llu: up to %.0f nits, %.2f%% above white", (unsigned long long)cnt.presents, most, 100.0 * (double)above / ((double)w * h));
++    }
++    glNamedFramebufferTexture(hdr_fbo, GL_COLOR_ATTACHMENT0, 0, 0);
++    glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    hdr_end();
++}
++
++std::string fps_text;
+ void present() {
+     ++cnt.presents;
+     int ww = 0, wh = 0;
+     SDL_GetWindowSizeInPixels(win, &ww, &wh);
+-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    const bool hdr = ww > 0 && wh > 0 && hdr_wanted();
++    GLuint out_fbo = 0;
++    if (hdr) {
++        if (screen_w != ww || screen_h != wh) {
++            if (screen_tex) glDeleteTextures(1, &screen_tex);
++            glCreateTextures(GL_TEXTURE_2D, 1, &screen_tex);
++            glTextureStorage2D(screen_tex, 1 + (int)std::log2((float)std::max(ww, wh)), GL_RGBA8, ww, wh);
++            glTextureParameteri(screen_tex, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
++            glTextureParameteri(screen_tex, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++            glTextureParameteri(screen_tex, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++            glTextureParameteri(screen_tex, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++            if (!screen_fbo) glCreateFramebuffers(1, &screen_fbo);
++            glNamedFramebufferTexture(screen_fbo, GL_COLOR_ATTACHMENT0, screen_tex, 0);
++            screen_w = ww; screen_h = wh;
++        }
++        out_fbo = screen_fbo;
++    }
++    glBindFramebuffer(GL_FRAMEBUFFER, out_fbo);
+     glDisable(GL_SCISSOR_TEST);
+     glColorMask(1, 1, 1, 1);
+     glClearColor(0, 0, 0, 1);
+@@ -1495,9 +2225,17 @@ void present() {
+         int dx = (int)std::lround(r.x), dy = (int)std::lround(r.y);
+         int dw = (int)std::lround(r.w), dh = (int)std::lround(r.h);
+         glNamedFramebufferTexture(copy_fbo, GL_COLOR_ATTACHMENT0, t.name, 0);
+-        glBlitNamedFramebuffer(copy_fbo, 0, 0, 0, t.w, t.h, dx, dy + dh, dx + dw, dy,   // top row first
++        glBlitNamedFramebuffer(copy_fbo, out_fbo, 0, 0, t.w, t.h, dx, dy + dh, dx + dw, dy,   // top row first
+                                GL_COLOR_BUFFER_BIT, GL_LINEAR);
+     }
++    if (menu_on && ww > 0 && wh > 0) {
++        MenuResult r = menu_frame(menu_in, ww, wh);
++        menu_in = {};
++        if (r != MenuResult::Stay) { menu_on = false; menu_hush = true; audio_hold(false); }
++        if (r == MenuResult::Quit) menu_choice = 1;
++        if (r == MenuResult::Restart) menu_choice = 2;
++    } else if (g_settings.fps && !fps_text.empty() && ww > 0 && wh > 0) menu_text(fps_text, 16, 22, 20, ww, wh);
++    glBindFramebuffer(GL_FRAMEBUFFER, out_fbo);
+     if (opt.dump_dir && cnt.presents % (uint64_t)opt.dump_every == 0 && ww > 0 && wh > 0) {
+         std::vector<uint8_t> px((size_t)ww * wh * 4), flip(px.size());   // the window, as shown
+         glReadPixels(0, 0, ww, wh, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+@@ -1507,7 +2245,9 @@ void present() {
+         std::snprintf(name, sizeof name, "/frame_%06llu.png", (unsigned long long)cnt.presents);
+         write_png(std::string(opt.dump_dir) + name, ww, wh, flip.data());
+     }
+-    SDL_GL_SwapWindow(win);
++    if (hdr) hdr_show(ww, wh);
++    else { hdr_hide(); SDL_GL_SwapWindow(win); }
++    glBindVertexArray(vao);                                 // as the game's draws expect it
+ }
+ 
+ void setup() {
+@@ -1589,7 +2329,20 @@ void setup() {
+ 
+ // ---- the game's side ------------------------------------------------------------------------------
+ bool video_enabled() { return opt.enabled; }
+-void video_configure(const VideoOptions& o) { opt = o; S = std::max(1, o.scale); }
++void video_configure(const VideoOptions& o) {
++    opt = o;
++    S = std::max(1, o.scale);
++    if (!opt.enabled) opt.aspect = 0;
++    if (opt.aspect < 0) {                        // the display's own shape
++        opt.aspect = 0;
++        if (SDL_InitSubSystem(SDL_INIT_VIDEO)) {
++            const SDL_DisplayMode* d = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
++            if (d && d->h > 0) opt.aspect = std::min((float)d->w / d->h, 4.0f);
++        }
++    }
++    if (!opt.widescreen || opt.aspect <= 16.0f / 9 + 0.01f) opt.aspect = 0;
++}
++float video_aspect() { return opt.aspect > 0 ? opt.aspect : opt.widescreen ? 16.0f / 9 : 4.0f / 3; }
+ 
+ VideoPerf g_vperf;
+ bool g_vperf_on = std::getenv("WIIKIT_PERF") != nullptr;
+@@ -1691,14 +2444,71 @@ ClassicState video_classic(int chan) {
+ void video_set_rumble(int chan, bool on) {
+     if (chan >= 0 && chan < 4) rumble_want[chan] = on;
+ }
++std::atomic<int> retrace_gap{0};             // microseconds, the longest between two retraces in the last second
+ void video_retrace() {
++    if (g_vperf_on) {
++        static Clock::time_point before = Clock::now();
++        auto now = Clock::now();
++        int g = (int)std::chrono::duration_cast<std::chrono::microseconds>(now - before).count();
++        before = now;
++        if (g > retrace_gap) retrace_gap = g;
++    }
+     retraces.fetch_add(1);
+     if (wake) SDL_SignalSemaphore(wake);
+ }
  
  // ---- the window --------------------------------------------------------------------------------
++// Fullscreen at a refresh rate the game's 60 frames a second go into: on a
++// display of 100 or 144 Hz some frames stay longer than others, a judder.
++// A desktop at such a rate (60, 120, 240) is kept, borderless; else, where the
++// display has one at the desktop's size, the nearest above 60 Hz is set, and
++// Windows puts the desktop's back when the window leaves the front.
++// WIIKIT_REFRESH=0: always the desktop's.
++void set_fullscreen(bool on) {
++    auto even = [](float hz) { float k = std::round(hz / 60); return k >= 1 && std::fabs(hz / 60 - k) < 0.01f * k; };
++    const SDL_DisplayMode* best = nullptr;
++    SDL_DisplayID id = SDL_GetDisplayForWindow(win);
++    const SDL_DisplayMode* desk = SDL_GetDesktopDisplayMode(id);
++    const char* keep = std::getenv("WIIKIT_REFRESH");
++    SDL_DisplayMode** modes = nullptr;
++    if (on && g_settings.smooth && desk && !even(desk->refresh_rate) && !(keep && *keep == '0')) {
++        int n = 0;
++        modes = SDL_GetFullscreenDisplayModes(id, &n);
++        for (int i = 0; modes && i < n; ++i)
++            if (modes[i]->w == desk->w && modes[i]->h == desk->h && modes[i]->pixel_density == desk->pixel_density &&
++                even(modes[i]->refresh_rate) && (!best || modes[i]->refresh_rate > best->refresh_rate))
++                best = modes[i];
++    }
++    if (on) {
++        SDL_SetWindowFullscreenMode(win, best);              // null: borderless at the desktop's
++        if (best) rt_log("video: fullscreen %d x %d at %.2f Hz (the desktop: %.2f)", best->w, best->h, best->refresh_rate, desk->refresh_rate);
++    }
++    SDL_free(modes);
++    SDL_SetWindowFullscreen(win, on);
++}
++namespace {
++void menu_apply() {
++    bool full = SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN;
++    static bool smooth = g_settings.smooth;
++    if (full != g_settings.fullscreen || (full && smooth != g_settings.smooth)) {
++        if (full && g_settings.fullscreen) set_fullscreen(false);
++        set_fullscreen(g_settings.fullscreen);
++    }
++    smooth = g_settings.smooth;
++    anisotropy = std::min(anisotropy_most, (float)std::max(1, g_settings.anisotropy));
++    std::memset(sampler_set, 0, sizeof sampler_set);
++    audio_volume((float)g_settings.volume / 100);
++}
++}  // namespace
++
  void video_run(const char* title) {
 +    if (std::getenv("WIIKIT_VPAD")) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
++    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_WII, "0");          // a Wii Remote is wiimote.cpp's
      if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) rt_die("video: SDL_Init: %s", SDL_GetError());
++    // WIIKIT_WIIMOTE=0: no real Remote; a scripted run takes none unless it is 1
++    const char* wm = std::getenv("WIIKIT_WIIMOTE");
++    real_remote = wpad_nunchuk() && (wm ? std::atoi(wm) != 0 : !std::getenv("WIIKIT_VPAD"));
++    if (real_remote) wiimote_start();
      SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
      SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 5);
+     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+@@ -1708,9 +2518,8 @@ void video_run(const char* title) {
+     // 720 lines at the screen's shape unless --window says otherwise;
+     // fullscreen is SDL's borderless one at the desktop's mode: the other
+     // windows stay, and the picture keeps its shape with bars at the sides
+-    int w0 = opt.window_w ? opt.window_w : (opt.widescreen ? 1280 : 960), h0 = opt.window_h ? opt.window_h : 720;
++    int w0 = opt.window_w ? opt.window_w : (int)std::lround(720 * video_aspect()), h0 = opt.window_h ? opt.window_h : 720;
+     SDL_WindowFlags wflags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE;
+-    if (opt.fullscreen) wflags |= SDL_WINDOW_FULLSCREEN;
+     win = SDL_CreateWindow(title, w0, h0, wflags);
+     if (!win) rt_die("video: SDL_CreateWindow: %s", SDL_GetError());
+     SDL_GLContext ctx = SDL_GL_CreateContext(win);
+@@ -1719,6 +2528,13 @@ void video_run(const char* title) {
+     SDL_GL_SetSwapInterval(0);                   // VI paces the presents
+     if (!gl_load()) rt_die("video: OpenGL functions missing");
+     rt_log("video: %s, %s", (const char*)glGetString(GL_RENDERER), (const char*)glGetString(GL_VERSION));
++    if (SDL_GL_ExtensionSupported("GL_EXT_texture_filter_anisotropic") || SDL_GL_ExtensionSupported("GL_ARB_texture_filter_anisotropic")) {
++        const char* an = std::getenv("WIIKIT_ANISO");         // 1: as the console filters
++        GLint most = 1;
++        glGetIntegerv(0x84FF /* GL_MAX_TEXTURE_MAX_ANISOTROPY */, &most);
++        anisotropy = (float)most;
++        anisotropy = std::clamp(an ? (float)std::atof(an) : 16.0f, 1.0f, std::max(1.0f, anisotropy));
++    }
+     if (debug) {
+         glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
+         glDebugMessageCallback(gl_debug, nullptr);
+@@ -1726,42 +2542,67 @@ void video_run(const char* title) {
+     wake = SDL_CreateSemaphore(0);
+     load_keys(opt.keys.empty() ? std::string("keys.txt") : opt.keys);
+     if (opt.scale <= 0) {
+-        // enough EFB lines for the screen's height at the window's first
+-        // size: 3 for 1080 or 1440 lines, 2 for 720
++        // enough EFB lines for the picture's height when it fills the
++        // display, 3 for 1080 or 1440 lines: the scale is chosen once, and
++        // the window may go fullscreen (F11) at any time
+         int ww = 0, wh = 0;
+         SDL_GetWindowSizeInPixels(win, &ww, &wh);
+-        float aspect = opt.widescreen ? 16.0f / 9 : 4.0f / 3;
++        if (const SDL_DisplayMode* d = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(win))) {
++            ww = std::max(ww, (int)std::lround((float)d->w * d->pixel_density));
++            wh = std::max(wh, (int)std::lround((float)d->h * d->pixel_density));
++        }
++        float aspect = video_aspect();
+         float sh = std::min((float)wh, (float)ww / aspect);
+         S = std::clamp((int)std::ceil(sh / 480 - 0.01f), 1, 4);
+     }
+-    rt_log("video: internal resolution x%d (EFB %d x %d)", S, EFB_W * S, EFB_H * S);
++    rt_log("video: internal resolution x%d (EFB %d x %d), anisotropy %.0f", S, EFB_W * S, EFB_H * S, anisotropy);
++    if (opt.fullscreen) set_fullscreen(true);
++    anisotropy_most = anisotropy;
++    if (!std::getenv("WIIKIT_ANISO")) anisotropy = std::min(anisotropy_most, (float)std::max(1, g_settings.anisotropy));
++    audio_volume((float)g_settings.volume / 100);
+     setup();
+     warm_start();
+ 
+     auto t0 = Clock::now(), t_title = t0;
+     uint64_t frames_then = 0;
+     uint32_t seen = retraces.load();
++    double gap_min = 1e9, gap_max = 0;           // milliseconds between presents, in the last second
+     std::string base_title = title;
++    double longest[6] = {};                      // ms, of the last second: events, pads, records, waiting, presenting, the title
++    auto lap = [&, last = Clock::now()](int i) mutable {
++        auto t = Clock::now();
++        if (i >= 0) longest[i] = std::max(longest[i], std::chrono::duration<double, std::milli>(t - last).count());
++        last = t;
++    };
+     for (;;) {
+         SDL_Event e;
+         bool quit = false;
++        lap(-1);
+         while (SDL_PollEvent(&e)) {
+             if (e.type == SDL_EVENT_QUIT) quit = true;
+             if (e.type == SDL_EVENT_GAMEPAD_ADDED) pad_added(e.gdevice.which);
++            if (e.type == SDL_EVENT_GAMEPAD_SENSOR_UPDATE) pad_sensor(e.gsensor);
+             if (e.type == SDL_EVENT_GAMEPAD_REMOVED) pad_removed(e.gdevice.which);
++            if (menu_on) menu_event(e);
+             // F11 or Alt+Enter: fullscreen and back
+             if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat &&
+                 (e.key.scancode == SDL_SCANCODE_F11 ||
+                  ((e.key.scancode == SDL_SCANCODE_RETURN || e.key.scancode == SDL_SCANCODE_KP_ENTER) &&
+                   (e.key.mod & SDL_KMOD_ALT))))
+-                SDL_SetWindowFullscreen(win, !(SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN));
++            {
++                set_fullscreen(!(SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN));
++                g_settings.fullscreen = !g_settings.fullscreen;
++                settings_save();
++            }
+             // F12: the next frame's GX commands to a file (debugging, as WIIKIT_GXTRACE)
+             if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F12 && !e.key.repeat)
+                 gx_trace_next_frame();
+             // Esc: the port's menu in place of the Wii's Home Button menu.
+             // While it is open the renderer stops, and the game with it as
+             // soon as its FIFO record queue is full.
+-            if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_ESCAPE && !e.key.repeat) {
++            if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_ESCAPE && !e.key.repeat && menu_ready() && wpad_nunchuk()) {
++                if (!menu_on) menu_start();
++            } else if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_ESCAPE && !e.key.repeat) {
+                 const SDL_MessageBoxButtonData buttons[] = {
+                     {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 0, "Resume"},
+                     {0, 1, "Quit"}};
+@@ -1769,21 +2610,27 @@ void video_run(const char* title) {
+                                           2, buttons, nullptr};
+                 int choice = 0;
+                 SDL_SetWindowRelativeMouseMode(win, false);
++                if (real_remote) wiimote_rumble(false);
+                 if (SDL_ShowMessageBox(&box, &choice) && choice == 1) quit = true;
+             }
+         }
+         auto now = Clock::now();
+         if (opt.quit_after > 0 && std::chrono::duration<double>(now - t0).count() > opt.quit_after) quit = true;
++        if (menu_choice) quit = true;
+         if (quit) {
+             rt_log("video: %llu frames, %llu presents, %llu draws, %llu programs (%llu linked, %llu from the shader cache)",
+                    (unsigned long long)cnt.frames, (unsigned long long)cnt.presents,
+                    (unsigned long long)cnt.draws, (unsigned long long)cnt.programs,
+                    (unsigned long long)cnt.linked, (unsigned long long)cnt.cached);
+             gx_report();
++            if (real_remote) wiimote_stop();
+             std::fflush(stdout);
++            if (menu_choice == 2) { SDL_HideWindow(win); menu_restart(); }
+             std::_Exit(0);
+         }
++        lap(0);
+         update_pad();
++        lap(1);
+         {
+             bool rel = want_relative && (SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS);
+             if (rel != SDL_GetWindowRelativeMouseMode(win)) SDL_SetWindowRelativeMouseMode(win, rel);
+@@ -1798,21 +2645,29 @@ void video_run(const char* title) {
+             double s = std::chrono::duration<double>(now - t_title).count();
+             char buf[256];
+             std::snprintf(buf, sizeof buf, "%s  |  %.1f fps", base_title.c_str(), (double)(cnt.frames - frames_then) / s);
+-            SDL_SetWindowTitle(win, buf);
++            // fullscreen: nobody sees it, and Windows takes a whole frame over it
++            if (!(SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN)) SDL_SetWindowTitle(win, buf);
+             if (g_vperf_on && cnt.frames > frames_then) {
+                 double f = (double)(cnt.frames - frames_then);
+                 auto ms = [&](std::atomic<uint64_t>& a) { return (double)a.exchange(0) / 1e6 / f; };
+                 double vtx = ms(g_vperf.vtx), tex = ms(g_vperf.tex), wait = ms(g_vperf.wait), draw = ms(g_vperf.draw),
+                        pres = ms(g_vperf.present);
+                 rt_log("perf: %.1f fps; frame %.1f ms; game thread: vertices %.1f, textures %.1f, waiting for the renderer %.1f; "
+-                       "renderer %.1f, presenting %.1f ms", f / s, 1000.0 * s / f, vtx, tex, wait, draw, pres);
++                       "renderer %.1f, presenting %.1f ms; between presents %.1f to %.1f (retraces %.1f); "
++                       "longest: events %.1f, pads %.1f, records %.1f, waiting %.1f, presenting %.1f, title %.1f", f / s, 1000.0 * s / f, vtx, tex, wait, draw, pres,
++                       gap_min, gap_max, retrace_gap.exchange(0) / 1000.0, longest[0], longest[1], longest[2], longest[3], longest[4], longest[5]);
++                for (double& l : longest) l = 0;
++                gap_min = 1e9; gap_max = 0;
+             }
++            std::snprintf(buf, sizeof buf, "%.0f", (double)(cnt.frames - frames_then) / s);
++            fps_text = buf;
+             frames_then = cnt.frames;
+             t_title = now;
+         }
+         warm_poll();
++        lap(5);
+         bool busy = false;
+-        for (int k = 0; k < 16; ++k) {
++        for (int k = 0; k < 16 && !menu_on; ++k) {         // the menu: the renderer stops, and the game with it
+             Chunk c;
+             {
+                 std::lock_guard<std::mutex> lk(qmx);
+@@ -1834,14 +2689,24 @@ void video_run(const char* title) {
+             busy = true;
+             if (retraces.load() != seen) break;
+         }
++        lap(2);
+         uint32_t r = retraces.load();
+         if (r != seen) {
+             seen = r;
+             auto tp = Clock::now();
+             present();
++            lap(4);
++            {
++                static Clock::time_point before = tp;
++                double g = std::chrono::duration<double, std::milli>(Clock::now() - before).count();
++                before = Clock::now();
++                gap_min = std::min(gap_min, g); gap_max = std::max(gap_max, g);
++            }
+             if (g_vperf_on) g_vperf.present += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - tp).count();
+             busy = true;
+         }
++        lap(-1);
+         if (!busy) SDL_WaitSemaphoreTimeout(wake, 5);
++        lap(3);
+     }
+ }
+diff --git a/runtime/video.h b/runtime/video.h
+index 3853216..63beec4 100644
+--- a/runtime/video.h
++++ b/runtime/video.h
+@@ -61,6 +61,7 @@ bool video_efb_read(std::vector<uint32_t>& argb, std::vector<uint32_t>& z);
+ // from the top (as a texture unit reads it); in the queue's order
+ bool video_copy_read(uint32_t addr, int w, int h, std::vector<uint8_t>& rgba);
+ 
++extern bool video_can_wide;                  // the port widens its camera: the menu offers the display's shape
+ struct VideoOptions {
+     bool enabled = true;
+     int scale = 0;                           // internal resolution: EFB x scale; 0 = from the window's height
+@@ -68,6 +69,7 @@ struct VideoOptions {
+     const char* dump_dir = nullptr;          // PNGs of presented frames
+     int dump_every = 60;                     // one PNG every N retraces
+     double quit_after = 0;                   // seconds; 0 = run until the window closes
++    float aspect = 0;                        // the picture's shape when a port draws wider than 16:9; < 0: the display's, 0: the console's
+     bool widescreen = false;                 // the console's screen is 16:9 (SYSCONF), else 4:3
+     bool fullscreen = false;                 // start fullscreen (borderless, at the desktop's mode)
+     int window_w = 0, window_h = 0;          // the window's size; 0 = 720 lines at the screen's shape
+@@ -82,6 +84,7 @@ struct VideoOptions {
+ };
+ enum { INPUT_MODE_AUTO, INPUT_MODE_PAD, INPUT_MODE_KEYBOARD };
+ void video_configure(const VideoOptions& o);
++float video_aspect();                         // the picture's shape, width over height; fixed from video_configure on
+ // The host's input as a Wii Remote (read by wpad.cpp): WPAD core button
+ // bits; the pointer over the picture VI shows, -1..1 with y down, when the
+ // mouse is inside it; shake while the Remote is to be shaken.
+@@ -89,7 +92,8 @@ void video_configure(const VideoOptions& o);
+ // sign of KPAD's acc.z then, while a game's expectation is found out)
+ // The Nunchuk (for a game that plays with one: wpad_set_nunchuk): C and Z in
+ // buttons (KPAD's 0x4000, 0x2000), its stick sx, sy (-1..1, y up).
+-struct PadState { uint32_t buttons = 0; float x = 0, y = 0; bool pointer = false, shake = false; int tilt = 0; float sx = 0, sy = 0; };
++// real: a real Remote is in use (wiimote.h), which has the accelerations.
++struct PadState { uint32_t buttons = 0; float x = 0, y = 0; bool pointer = false, shake = false; int tilt = 0; float sx = 0, sy = 0; bool real = false; };
+ PadState video_pad();
+ // A Classic Controller on each of the four channels (for a game that plays
+ // with one: wpad_set_classic). Gamepads (SDL's: XInput, DualShock and
+diff --git a/runtime/wiiboot.cpp b/runtime/wiiboot.cpp
+index 245344a..dd1221b 100644
+--- a/runtime/wiiboot.cpp
++++ b/runtime/wiiboot.cpp
+@@ -33,6 +33,7 @@
+ #include "disc.h"
+ #include "mem.h"
+ #include "rt.h"
++#include "settings.h"
+ #include "video.h"
+ #include <algorithm>
+ #include <chrono>
+@@ -47,9 +48,9 @@ int main(int argc, char** argv) {
+                              "[--mmio-log] [--watch SECONDS]\n"
+                              "                            [--no-video] [--no-audio] [--scale N] [--frames-ahead N] "
+                              "[--dump DIR] [--dump-every N] [--quit-after SECONDS]\n"
+-                             "                            [--aspect 16:9|4:3] [--language en|fr|es|de|it|nl|ja] "
++                             "                            [--aspect 16:9|4:3|screen|W:H] [--language en|fr|es|de|it|nl|ja] "
+                              "[--fullscreen] [--window WxH] [--keys FILE]\n"
+-                             "                            [--input auto|pad|keyboard]\n");
++                             "                            [--settings FILE] [--hdr] [--input auto|pad|keyboard]\n");
+         return 2;
+     }
+     int watch = 0;
+@@ -57,8 +58,20 @@ int main(int argc, char** argv) {
+     VideoOptions vo;
+     SysconfOptions so;
+     std::string root = argv[1], nand = root + "/../nand", fonts = root + "/../fonts";
++    // the menu's settings first; the command line has the last word
++    std::string settings = root + "/../settings.ini";
++    for (int i = 2; i + 1 < argc; ++i) if (!std::strcmp(argv[i], "--settings")) settings = argv[i + 1];
++    settings_load(settings);
++    vo.fullscreen = g_settings.fullscreen;
++    vo.scale = g_settings.scale;
++    if (g_settings.wide) vo.aspect = -1;
++    {
++        static const char* codes[] = {"ja", "en", "de", "fr", "es", "it", "nl"};
++        for (int l = 0; l < 7; ++l) if (g_settings.language == codes[l]) so.language = l;
++    }
+     for (int i = 2; i < argc; ++i) {
+-        if (!std::strcmp(argv[i], "--nand") && i + 1 < argc) nand = argv[++i];
++        if (!std::strcmp(argv[i], "--settings") && i + 1 < argc) ++i;
++        else if (!std::strcmp(argv[i], "--nand") && i + 1 < argc) nand = argv[++i];
+         else if (!std::strcmp(argv[i], "--fonts") && i + 1 < argc) fonts = argv[++i];
+         else if (!std::strcmp(argv[i], "--symbols") && i + 1 < argc) rt_load_symbols(argv[++i]);
+         else if (!std::strcmp(argv[i], "--mmio-log")) g_mmio_log = true;
+@@ -72,16 +85,23 @@ int main(int argc, char** argv) {
+         else if (!std::strcmp(argv[i], "--quit-after") && i + 1 < argc) vo.quit_after = std::atof(argv[++i]);
+         else if (!std::strcmp(argv[i], "--aspect") && i + 1 < argc) {
+             std::string a = argv[++i];
+-            if (a == "16:9") so.aspect = 1;
+-            else if (a == "4:3") so.aspect = 0;
+-            else { std::fprintf(stderr, "wiiboot: --aspect is 16:9 or 4:3\n"); return 2; }
++            if (a == "16:9") { so.aspect = 1; vo.aspect = 0; }
++            else if (a == "4:3") { so.aspect = 0; vo.aspect = 0; }
++            else if (a == "screen") { so.aspect = 1; vo.aspect = -1; }
++            else {
++                float w = 0, h = 0;                              // wider than 16:9: for a port that widens its camera
++                if (std::sscanf(a.c_str(), "%f:%f", &w, &h) == 2 && h > 0) vo.aspect = w / h;
++                if (!(vo.aspect > 16.0f / 9 && vo.aspect <= 4)) { std::fprintf(stderr, "wiiboot: --aspect is 16:9, 4:3, screen or a wider W:H (21:9)\n"); return 2; }
++                so.aspect = 1;
++            }
+         } else if (!std::strcmp(argv[i], "--language") && i + 1 < argc) {
+             static const char* codes[] = {"ja", "en", "de", "fr", "es", "it", "nl"};   // IPL.LNG's order
+             for (int l = 0; l < 7; ++l)
+                 if (!std::strcmp(argv[i + 1], codes[l])) so.language = l;
+             if (so.language < 0) { std::fprintf(stderr, "wiiboot: --language is one of en fr es de it nl ja\n"); return 2; }
+             ++i;
+-        } else if (!std::strcmp(argv[i], "--fullscreen")) vo.fullscreen = true;
++        } else if (!std::strcmp(argv[i], "--fullscreen")) vo.fullscreen = g_settings.fullscreen = true;
++        else if (!std::strcmp(argv[i], "--hdr")) g_settings.hdr = true;
+         else if (!std::strcmp(argv[i], "--keys") && i + 1 < argc) vo.keys = argv[++i];
+         else if (!std::strcmp(argv[i], "--shader-list") && i + 1 < argc) vo.shader_lists.push_back(argv[++i]);
+         else if (!std::strcmp(argv[i], "--input") && i + 1 < argc) {
+diff --git a/runtime/wiimote.cpp b/runtime/wiimote.cpp
+new file mode 100644
+index 0000000..7299439
+--- /dev/null
++++ b/runtime/wiimote.cpp
+@@ -0,0 +1,377 @@
++// wiikit runtime — a real Wii Remote (wiimote.h).
++//
++// The protocol is wiibrew.org's "Wiimote", "Wiimote/Extension Controllers"
++// and "Wiimote/Extension Controllers/Wii Motion Plus". The Remote sends
++// report 0x35 all the time: buttons, accelerometer, 16 bytes of extension.
++// With a MotionPlus those alternate between its gyroscopes and the Nunchuk
++// plugged into it. Two bits of every report it is sent drive the motor, so
++// that each one written says whether it is on.
++//
++// No sensor bar is needed: the pointing camera is left off, and the pointer
++// comes from the gyroscopes (video.cpp), their zero found again whenever the
++// Remote lies still.
++#include "wiimote.h"
++#include "rt.h"
++#include <SDL3/SDL.h>
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <thread>
++
++namespace {
++using Clock = std::chrono::steady_clock;
++constexpr float kRad = 0.017453293f;
++
++std::mutex mx;                               // what the thread shares
++WiimoteState state;
++float turned_x = 0, turned_y = 0;
++struct Acc { Clock::time_point t; float a[3]; };
++constexpr int kRing = 64;
++struct Ring {
++    Acc v[kRing];
++    int n = 0;                               // written so far
++    void add(Clock::time_point t, const float a[3]) { Acc& x = v[n++ % kRing]; x.t = t; std::copy(a, a + 3, x.a); }
++    // the reading at t, between the two around it; the newest after the last
++    void at(Clock::time_point t, float out[3]) const {
++        if (!n) { out[0] = out[2] = 0; out[1] = -1; return; }
++        const Acc* after = &v[(n - 1) % kRing];
++        for (int i = n - 1; i >= 0 && i > n - kRing; --i) {
++            const Acc& b = v[i % kRing];
++            if (b.t <= t) {
++                float span = std::chrono::duration<float>(after->t - b.t).count();
++                float k = span > 0 ? std::min(1.0f, std::chrono::duration<float>(t - b.t).count() / span) : 0;
++                for (int j = 0; j < 3; ++j) out[j] = b.a[j] + (after->a[j] - b.a[j]) * k;
++                return;
++            }
++            after = &b;
++        }
++        std::copy(after->a, after->a + 3, out);
++    }
++} remote_acc, nunchuk_acc;
++std::atomic<bool> motor{false}, stopping{false}, stopped{true};
++
++struct Remote {
++    SDL_hid_device* dev = nullptr;
++    bool dead = false, motor_on = false;
++    uint8_t in[32] = {};
++    int got = 0;
++
++    // what is plugged in
++    bool mplus = false, nunchuk = false;
++    bool port = false;                       // the status report's: something in the port
++    float zero[3] = {512, 512, 512}, one[3] = {104, 104, 104};             // the accelerometer: at 0 g, counts a g
++    float nzero[3] = {512, 512, 512}, none[3] = {205, 205, 205};           // the Nunchuk's
++    float cx = 128, cy = 128;                                             // its stick's centre
++
++    // the gyroscopes, on axes right, up and towards the player
++    float bias[3] = {0, 0, 0}, mean[3] = {}, spread = 0;
++    int still = 0;
++    bool settled = false, steady = false;    // steady: the accelerometer does not change
++    float slow_acc[3] = {};
++    float up[3] = {0, 1, 0};
++    Clock::time_point last_gyro{};
++    Clock::time_point last_ext{}, port_changed{};
++
++    bool send(uint8_t id, std::initializer_list<uint8_t> body) {
++        uint8_t b[22] = {id};
++        std::copy(body.begin(), body.end(), b + 1);
++        motor_on = motor.load() && !stopping.load();
++        if (motor_on) b[1] |= 1;
++        if (SDL_hid_write(dev, b, sizeof b) < 0) { dead = true; return false; }
++        return true;
++    }
++    bool read(int ms) {
++        got = SDL_hid_read_timeout(dev, in, sizeof in, ms);
++        if (got < 0) dead = true;
++        return got > 0;
++    }
++    bool wait(uint8_t id, int ms) {          // reads until a report `id`
++        auto end = Clock::now() + std::chrono::milliseconds(ms);
++        while (!dead && Clock::now() < end)
++            if (read(20) && in[0] == id) return true;
++        return false;
++    }
++    bool poke(uint32_t reg, uint8_t v) {     // one byte of a register
++        for (int i = 0; i < 2 && !dead; ++i) {
++            if (!send(0x16, {0x04, uint8_t(reg >> 16), uint8_t(reg >> 8), uint8_t(reg), 1, v})) return false;
++            if (wait(0x22, 300) && in[3] == 0x16) return in[4] == 0;
++        }
++        return false;
++    }
++    bool peek(uint8_t space, uint32_t a, uint8_t* out, int n) {   // space 0: the EEPROM, 4: the registers; n <= 16
++        for (int i = 0; i < 2 && !dead; ++i) {
++            if (!send(0x17, {space, uint8_t(a >> 16), uint8_t(a >> 8), uint8_t(a), 0, uint8_t(n)})) return false;
++            if (!wait(0x21, 300) || in[4] != uint8_t(a >> 8) || in[5] != uint8_t(a)) continue;
++            if ((in[3] & 15) || (in[3] >> 4) + 1 < n) return false;
++            std::memcpy(out, in + 6, (size_t)n);
++            return true;
++        }
++        return false;
++    }
++    bool status() {
++        if (!send(0x15, {0}) || !wait(0x20, 500)) return false;
++        port = in[3] & 2;
++        return true;
++    }
++
++    void calibration(const uint8_t* c, float z[3], float g[3], float low, float high) {
++        for (int i = 0; i < 3; ++i) {
++            float a = float(c[i] << 2 | (c[3] >> (4 - 2 * i) & 3)), b = float(c[4 + i] << 2 | (c[7] >> (4 - 2 * i) & 3));
++            if (a > 400 && a < 624 && b - a > low && b - a < high) { z[i] = a; g[i] = b - a; }
++        }
++    }
++
++    // Finds what is plugged in and starts it. A Nunchuk is started before the
++    // MotionPlus it is plugged into is switched to pass it through.
++    bool setup() {
++        send(0x11, {0x10});                                   // player 1's light
++        uint8_t id[6], c[16];
++        if (peek(4, 0xA400FA, id, 6) && id[2] == 0xA4 && id[3] == 0x20 && id[5] == 0x05) {   // a MotionPlus still on: off
++            poke(0xA400F0, 0x55);
++            std::this_thread::sleep_for(std::chrono::milliseconds(300));
++        }
++        if (peek(0, 0x16, c, 10)) calibration(c, zero, one, 70, 140);
++        bool inactive = peek(4, 0xA600FA, id, 6) && id[2] == 0xA6 && id[3] == 0x20 && id[5] == 0x05;
++        if (!status()) return false;
++        nunchuk = false;
++        if (port) {
++            poke(0xA400F0, 0x55);
++            poke(0xA400FB, 0x00);
++            if (peek(4, 0xA400FA, id, 6) && id[2] == 0xA4 && id[3] == 0x20 && id[4] == 0 && id[5] == 0) {
++                nunchuk = true;
++                if (peek(4, 0xA40020, c, 16)) {
++                    calibration(c, nzero, none, 140, 280);
++                    if (c[10] > 90 && c[10] < 166) cx = c[10];
++                    if (c[13] > 90 && c[13] < 166) cy = c[13];
++                }
++            }
++        }
++        mplus = false;
++        if (inactive) {
++            poke(0xA600F0, 0x55);
++            for (int i = 0; i < 3 && !mplus && !dead; ++i) {
++                poke(0xA600FE, nunchuk ? 0x05 : 0x04);
++                std::this_thread::sleep_for(std::chrono::milliseconds(150));
++                mplus = peek(4, 0xA400FA, id, 6) && id[2] == 0xA4 && id[3] == 0x20 && id[5] == 0x05;
++            }
++        }
++        last_gyro = {};
++        port_changed = {};
++        last_ext = Clock::now();
++        uint8_t k[32] = {};
++        if (mplus && std::getenv("WIIKIT_WIIMOTE_RAW")) {
++            peek(4, 0xA40020, k, 16); peek(4, 0xA40030, k + 16, 16);
++            std::string t;
++            for (uint8_t b : k) { char h[4]; std::snprintf(h, 4, "%02X ", b); t += h; }
++            rt_log("raw MotionPlus calibration %s", t.c_str());
++        }
++        rt_log("wiimote: connected%s%s", nunchuk ? ", a Nunchuk" : "", mplus ? ", a MotionPlus" : "");
++        return report();
++    }
++    bool report() { return send(0x12, {0x04, 0x35}); }
++
++    void gyro(const uint8_t* e, Clock::time_point now) {
++        // 8192 counts are 595 degrees a second, or 2000/440 times that when fast (checked against gravity's
++        // direction through turns of a real one). Its zero may lie far off: one at rest read 1680.
++        auto rate = [&](int i, bool slow) { return float((e[i] | (e[3 + i] & 0xFC) << 6) - 8192) * (slow ? 595.0f : 595.0f * 2000 / 440) / 8192.0f; };
++        float yaw = rate(0, e[3] & 2), roll = rate(1, e[4] & 2), pitch = rate(2, e[3] & 1);
++        float w[3] = {-pitch, yaw, roll};                     // degrees a second, right-handed
++        // still: for half a second no axis strays from its mean; that mean is the zero
++        float off = 0;
++        for (int i = 0; i < 3; ++i) { off = std::max(off, std::fabs(w[i] - mean[i])); }
++        if (off > 6.0f || !steady || (settled && std::hypot(w[0] - bias[0], w[1] - bias[1], w[2] - bias[2]) > 8.0f)) {
++            still = 0;
++            std::copy(w, w + 3, mean);
++        } else {
++            ++still;
++            for (int i = 0; i < 3; ++i) mean[i] += (w[i] - mean[i]) / (float)std::min(still + 1, 50);
++            if (still > 40) {
++                for (int i = 0; i < 3; ++i) bias[i] = settled ? bias[i] + (mean[i] - bias[i]) * 0.05f : mean[i];
++                if (!settled) rt_log("wiimote: gyroscopes settled (%.1f %.1f %.1f)", bias[0], bias[1], bias[2]);
++                settled = true;
++            }
++        }
++        float dt = std::chrono::duration<float>(now - last_gyro).count();
++        last_gyro = now;
++        if (!settled || !(dt > 0 && dt < 0.2f)) return;
++        for (int i = 0; i < 3; ++i) w[i] -= bias[i];
++        // up, as the Remote sees it, turns against it; the accelerometer keeps it true (accel())
++        float k = dt * kRad, u[3] = {up[0] - (w[1] * up[2] - w[2] * up[1]) * k, up[1] - (w[2] * up[0] - w[0] * up[2]) * k,
++                                     up[2] - (w[0] * up[1] - w[1] * up[0]) * k};
++        std::copy(u, u + 3, up);
++        // it points along (0, 0, -1): right on the screen is that x up
++        float r = std::hypot(up[0], up[1]);
++        if (r < 0.3f) return;                                 // pointing at the ceiling or the floor
++        float left = w[0] * up[0] + w[1] * up[1] + w[2] * up[2], upward = (w[0] * up[1] - w[1] * up[0]) / r;
++        std::lock_guard<std::mutex> lk(mx);
++        turned_x -= left * dt;
++        turned_y -= upward * dt;
++    }
++    void accel(const float a[3]) {                            // KPAD's axes
++        float d = 0;
++        for (int i = 0; i < 3; ++i) { d = std::max(d, std::fabs(a[i] - slow_acc[i])); slow_acc[i] += (a[i] - slow_acc[i]) * 0.05f; }
++        steady = d < 0.04f;
++        float m = std::hypot(a[0], a[1], a[2]);
++        if (m < 0.9f || m > 1.1f) return;
++        float u[3] = {a[0] / m, -a[1] / m, a[2] / m};
++        float n = 0;
++        for (int i = 0; i < 3; ++i) { up[i] += (u[i] - up[i]) * 0.02f; n += up[i] * up[i]; }
++        for (float& x : up) x /= std::sqrt(n);
++    }
++
++    void data() {                                             // a report 0x35
++        auto now = Clock::now();
++        const uint8_t* e = in + 6;
++        static const bool raw_log = std::getenv("WIIKIT_WIIMOTE_RAW") != nullptr;   // every report, for a look at the protocol
++        if (raw_log) rt_log("raw %.3f %02X%02X %02X%02X%02X %02X %02X %02X %02X %02X %02X", std::chrono::duration<double>(now.time_since_epoch()).count(),
++                            in[1], in[2], in[3], in[4], in[5], e[0], e[1], e[2], e[3], e[4], e[5]);
++        uint32_t buttons = (in[1] & 0x1F) | (uint32_t)(in[2] & 0x9F) << 8;
++        float raw[3] = {float(in[3] << 2 | (in[1] >> 5 & 3)), float(in[4] << 2 | (in[2] >> 4 & 2)), float(in[5] << 2 | (in[2] >> 5 & 2))};
++        float g[3];
++        for (int i = 0; i < 3; ++i) g[i] = (raw[i] - zero[i]) / one[i];
++        // KPAD's axes, as read_kpad_acc makes them: -x, -z, y, at most 3.4 g (the Nunchuk's 2.1)
++        auto kpad = [](const float* v, float most, float* o) {
++            o[0] = std::clamp(-v[0], -most, most); o[1] = std::clamp(-v[2], -most, most); o[2] = std::clamp(v[1], -most, most);
++        };
++        float a[3], na[3] = {0, -1, 0};
++        kpad(g, 3.4f, a);
++        accel(a);
++        bool fresh = false, c = false, z = false;
++        float sx = 0, sy = 0;
++        bool is_gyro = mplus && (e[5] & 2);
++        bool valid = !(e[0] == 0xFF && e[1] == 0xFF && e[2] == 0xFF && e[3] == 0xFF && e[4] == 0xFF && e[5] == 0xFF);
++        if (valid && (mplus || nunchuk)) last_ext = now;
++        // a Nunchuk plugged into, or out of, the MotionPlus
++        if (mplus && valid && bool(e[4] & 1) != nunchuk) {
++            if (port_changed == Clock::time_point{}) port_changed = now;
++        } else if (valid) port_changed = {};
++        if (valid && is_gyro) gyro(e, now);
++        else if (valid && nunchuk && (!mplus || ((e[4] & 1) && !(e[5] & 1)))) {
++            float v[3];
++            if (mplus) {
++                v[0] = float(e[2] << 2 | (e[5] >> 3 & 2)); v[1] = float(e[3] << 2 | (e[5] >> 4 & 2));
++                v[2] = float((e[4] & 0xFE) << 2 | (e[5] >> 5 & 6));
++                c = !(e[5] & 8); z = !(e[5] & 4);
++            } else {
++                v[0] = float(e[2] << 2 | (e[5] >> 2 & 3)); v[1] = float(e[3] << 2 | (e[5] >> 4 & 3));
++                v[2] = float(e[4] << 2 | (e[5] >> 6 & 3));
++                c = !(e[5] & 2); z = !(e[5] & 1);
++            }
++            for (int i = 0; i < 3; ++i) v[i] = (v[i] - nzero[i]) / none[i];
++            kpad(v, 2.1f, na);
++            // KPAD's own travel for it: from 15 counts off the centre to 71
++            float x = e[0] - cx, y = e[1] - cy, r = std::hypot(x, y);
++            if (r > 15) { float k = std::min(1.0f, (r - 15) / 56) / r; sx = x * k; sy = y * k; }
++            fresh = true;
++        }
++        std::lock_guard<std::mutex> lk(mx);
++        remote_acc.add(now, a);
++        state.connected = true;
++        state.nunchuk = nunchuk;
++        state.gyro = mplus && settled;
++        if (fresh) {
++            nunchuk_acc.add(now, na);
++            state.sx = sx; state.sy = sy;
++            state.buttons = (c ? 0x4000u : 0) | (z ? 0x2000u : 0);
++        } else if (!nunchuk) { state.sx = state.sy = 0; state.buttons = 0; }
++        state.buttons = (state.buttons & 0x6000) | buttons;
++    }
++
++    void run() {
++        if (!setup()) return;
++        auto heard = Clock::now(), looked = heard;
++        while (!dead && !stopping) {
++            if (motor.load() != motor_on) send(0x10, {0});
++            auto now = Clock::now();
++            if (!read(20)) {
++                if (now - heard > std::chrono::seconds(3)) {   // asleep, gone, or it lost the mode it was told
++                    if (!status()) return;
++                    report();
++                    heard = Clock::now();
++                }
++                continue;
++            }
++            heard = now;
++            if (in[0] == 0x35) data();
++            else if (in[0] == 0x20) {                          // told of a change in the port: it stops reporting
++                port = in[3] & 2;
++                report();
++                if (!mplus && port != nunchuk && !setup()) return;
++            }
++            using std::chrono::milliseconds;
++            bool changed = port_changed != Clock::time_point{} && now - port_changed > milliseconds(500);
++            bool silent = (mplus || nunchuk) && now - last_ext > milliseconds(1500);
++            if ((changed || silent) && !setup()) return;
++            if (!mplus && now - looked > std::chrono::seconds(5)) {   // a MotionPlus put on later says nothing
++                looked = now;
++                uint8_t id[6];
++                if (peek(4, 0xA600FA, id, 6) && id[2] == 0xA6 && id[5] == 0x05 && !setup()) return;
++            }
++        }
++    }
++};
++
++void loop() {
++    SDL_hid_init();
++    stopped = false;
++    while (!stopping) {
++        std::string path;
++        SDL_hid_device_info* all = SDL_hid_enumerate(0x057E, 0);
++        for (auto* d = all; d; d = d->next)
++            if ((d->product_id == 0x0306 || d->product_id == 0x0330) && d->path) { path = d->path; break; }
++        SDL_hid_free_enumeration(all);
++        if (!path.empty()) {
++            Remote r;
++            r.dev = SDL_hid_open_path(path.c_str());
++            if (r.dev) {
++                r.run();
++                if (!r.dead) r.send(0x10, {0});               // stopping: the motor off
++                SDL_hid_close(r.dev);
++                std::lock_guard<std::mutex> lk(mx);
++                if (state.connected) rt_log("wiimote: disconnected");
++                state = {};
++                remote_acc.n = nunchuk_acc.n = 0;
++                turned_x = turned_y = 0;
++            }
++        }
++        for (int i = 0; i < 10 && !stopping; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
++    }
++    stopped = true;
++}
++}  // namespace
++
++void wiimote_start() {
++    static bool once = false;
++    if (once) return;
++    once = true;
++    std::thread(loop).detach();
++}
++WiimoteState wiimote_state() {
++    std::lock_guard<std::mutex> lk(mx);
++    return state;
++}
++void wiimote_take_motion(float& right, float& down) {
++    std::lock_guard<std::mutex> lk(mx);
++    right = turned_x;
++    down = turned_y;
++    turned_x = turned_y = 0;
++}
++bool wiimote_acc(double age, float remote[3], float nunchuk[3]) {
++    auto t = Clock::now() - std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(age));
++    std::lock_guard<std::mutex> lk(mx);
++    if (!state.connected) return false;
++    remote_acc.at(t, remote);
++    nunchuk_acc.at(t, nunchuk);
++    return true;
++}
++void wiimote_rumble(bool on) { motor = on; }
++void wiimote_stop() {
++    stopping = true;
++    for (int i = 0; i < 50 && !stopped; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
++}
+diff --git a/runtime/wiimote.h b/runtime/wiimote.h
+new file mode 100644
+index 0000000..f3d2c2c
+--- /dev/null
++++ b/runtime/wiimote.h
+@@ -0,0 +1,20 @@
++// wiikit runtime — a real Wii Remote, over Bluetooth, as a HID device the PC
++// is already paired with. Its thread finds it, sets it up and reads it.
++#pragma once
++#include <cstdint>
++
++struct WiimoteState {
++    bool connected = false, nunchuk = false, gyro = false;   // gyro: a MotionPlus, its readings settled
++    uint32_t buttons = 0;                    // KPAD's bits, C (0x4000) and Z (0x2000) of the Nunchuk among them
++    float sx = 0, sy = 0;                    // the Nunchuk's stick, -1..1, y up
++};
++void wiimote_start();                        // once; looks for a Remote for as long as the program runs
++WiimoteState wiimote_state();
++// Where the Remote has turned since the last call, in degrees, right and
++// down, however it is rolled in the hand (the MotionPlus's gyroscopes).
++void wiimote_take_motion(float& right, float& down);
++// The accelerations `age` seconds ago, in g and on KPAD's axes: the
++// Remote's and the Nunchuk's, (0, -1, 0) when level. False without a Remote.
++bool wiimote_acc(double age, float remote[3], float nunchuk[3]);
++void wiimote_rumble(bool on);
++void wiimote_stop();                         // at exit: the motor off
 diff --git a/runtime/wpad.cpp b/runtime/wpad.cpp
-index 7e95621..14c694c 100644
+index 7e95621..9e991b3 100644
 --- a/runtime/wpad.cpp
 +++ b/runtime/wpad.cpp
-@@ -12,6 +12,11 @@
+@@ -12,12 +12,21 @@
  // the next. acc_speed, the change of acceleration between samples, is what
  // games compare with a threshold (Victorious: 0.4, over two frames).
  //
@@ -1132,7 +3765,25 @@ index 7e95621..14c694c 100644
  // A game that plays with the Nunchuk (wpad_set_nunchuk) finds one on channel
  // 0's Remote: its stick and C and Z from video.cpp's PadState, held still
  // (gravity along -y), in KPAD's ex_status.fs and in WPAD's own samples as a
-@@ -52,6 +57,7 @@ uint32_t kpad_status_size = 0xF0;                   // the SDK's KPADStatus: 0xF
+ // WPADFSStatus, and told by the connect and extension callbacks as the
+ // Classic is.
+ //
++// A real Remote (wiimote.cpp) is merged into video.cpp's PadState; the
++// accelerations of it and its Nunchuk are read here, each sample the one of
++// its own time.
++//
+ // A game that plays with the Classic Controller (wpad_set_classic) finds one
+ // on each channel that has a Classic from video.cpp (video_classic: channel 0
+ // the keyboard and the first pad, the others the pads plugged in), in the
+@@ -38,6 +47,7 @@
+ // channel's controller comes or goes.
+ #include "rt.h"
+ #include "video.h"
++#include "wiimote.h"
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
+@@ -52,6 +62,7 @@ uint32_t kpad_status_size = 0xF0;                   // the SDK's KPADStatus: 0xF
  bool classic_game = false;
  bool nunchuk_game = false;                          // a Nunchuk on channel 0's Remote
  WpadClassicFilter classic_filter = nullptr;
@@ -1140,12 +3791,12 @@ index 7e95621..14c694c 100644
  bool motor_enabled = true;                          // SYSCONF's BT.MOT: rumble on, as a console ships
  
  void ret(PPCContext& c, uint32_t v) { c.r[3] = v; }
-@@ -151,15 +157,47 @@ void hle_WPADProbe(PPCContext& c) {                  // (chan, u32* type)
+@@ -151,15 +162,47 @@ void hle_WPADProbe(PPCContext& c) {                  // (chan, u32* type)
      ret(c, here ? 0 : (uint32_t)WPAD_ERR_NO_CONTROLLER);
  }
  
 -struct Prev { uint32_t hold = 0, cl_hold = 0; float x = 0, y = 0; float acc[3] = {0, -1, 0}; bool swing = false; };
-+struct Prev { uint32_t hold = 0, cl_hold = 0; float x = 0, y = 0; float acc[3] = {0, -1, 0}; bool swing = false;
++struct Prev { uint32_t hold = 0, cl_hold = 0; float x = 0, y = 0; float acc[3] = {0, -1, 0}, nacc[3] = {0, -1, 0}; bool swing = false;
 +              uint64_t last = 0; int shaken = 0; };   // sampled at a rate: when last read, samples into a shake
  Prev prev[4];
  
@@ -1168,7 +3819,7 @@ index 7e95621..14c694c 100644
 +
 +// KPADRead(chan, KPADStatus* samples, len): the samples, newest first.
  // KPADReadEx(chan, samples, len, s32* err) is the same with an error out.
-+void write_sample(uint32_t chan, uint32_t s);
++void write_sample(uint32_t chan, uint32_t s, double age = 0);
  void hle_KPADRead(PPCContext& c) {
      deliver(c);
      uint32_t chan = c.r[3], s = c.r[4], len = c.r[5];
@@ -1177,7 +3828,7 @@ index 7e95621..14c694c 100644
 +    uint32_t trig = 0, release = 0;
 +    for (uint32_t i = n; i-- > 0;) {                  // the oldest first, each on the one before
 +        uint32_t a = s + i * kpad_status_size;
-+        write_sample(chan, a);
++        write_sample(chan, a, sample_rate ? 0.01 + (double)i / sample_rate : 0);   // 10 ms behind: between two reports
 +        trig |= ld32(a + 0x04);
 +        release |= ld32(a + 0x08);
 +    }
@@ -1186,21 +3837,41 @@ index 7e95621..14c694c 100644
 +    ret(c, n);
 +}
 +
-+void write_sample(uint32_t chan, uint32_t s) {
++void write_sample(uint32_t chan, uint32_t s, double age) {
      Prev& pv = prev[chan];
      // the Remote: the host's on channel 0; one that holds a Classic
      // Controller points nowhere and has no button pressed
-@@ -171,7 +209,8 @@ void hle_KPADRead(PPCContext& c) {
+@@ -171,7 +214,10 @@ void hle_KPADRead(PPCContext& c) {
      pv.hold = p.buttons;
      float acc[3] = {0, -1, 0};                        // gravity, the Remote level
      if (p.tilt) { acc[1] = 0; acc[2] = (float)p.tilt; p.pointer = false; }   // raised: along its length
 -    if (p.shake) acc[0] = (pv.swing = !pv.swing) ? 2.0f : -2.0f;
 +    if (sample_rate) acc[0] = shake_sample(pv, p.shake);
 +    else if (p.shake) acc[0] = (pv.swing = !pv.swing) ? 2.0f : -2.0f;
++    float nacc[3] = {0, -1, 0}, real[3];
++    if (p.real && wiimote_acc(age, real, nacc) && !p.shake && !p.tilt && !acc[0]) std::copy(real, real + 3, acc);
      float d2 = 0, a2 = 0;
      for (int i = 0; i < 3; ++i) {
          stf(s + 0x0C + 4 * i, acc[i]);                // acc
-@@ -217,7 +256,6 @@ void hle_KPADRead(PPCContext& c) {
+@@ -200,8 +246,15 @@ void hle_KPADRead(PPCContext& c) {
+     if (dev == WPAD_DEV_FREESTYLE) {                  // ex_status.fs: the stick, the Nunchuk held still
+         stf(s + 0x60, p.sx);
+         stf(s + 0x64, p.sy);
+-        stf(s + 0x6C, -1.0f);                         // acc: gravity along -y
+-        stf(s + 0x74, 1.0f);                          // acc_value; acc_speed 0
++        float n2 = 0, v2 = 0;
++        for (int i = 0; i < 3; ++i) {                 // acc: gravity along -y
++            stf(s + 0x68 + 4 * i, nacc[i]);
++            n2 += nacc[i] * nacc[i];
++            v2 += (nacc[i] - pv.nacc[i]) * (nacc[i] - pv.nacc[i]);
++            pv.nacc[i] = nacc[i];
++        }
++        stf(s + 0x74, std::sqrt(n2));                 // acc_value
++        stf(s + 0x78, std::sqrt(v2));                 // acc_speed
+     }
+     if (classic_game) {                               // ex_status.cl
+         ClassicState k = video_classic((int)chan);
+@@ -217,7 +270,6 @@ void hle_KPADRead(PPCContext& c) {
          stf(s + 0x7C, k.lt);                          // ltrigger, rtrigger
          stf(s + 0x80, k.rt);
      }
@@ -1208,7 +3879,7 @@ index 7e95621..14c694c 100644
  }
  
  void hle_KPADReadEx(PPCContext& c) {
-@@ -367,8 +405,10 @@ void hle_kpad_wpad_status(PPCContext& c) {
+@@ -367,8 +419,10 @@ void hle_kpad_wpad_status(PPCContext& c) {
  }  // namespace
  
  void wpad_set_kpad_status_size(uint32_t size) { kpad_status_size = size; }

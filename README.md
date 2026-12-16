@@ -41,16 +41,45 @@ but no game data. Nothing else needs to be installed. On first run:
 3. The game is built on your PC, once: about a minute on a fast PC, several on
    others. Then it opens.
 
-Start the same program to play again. Your saves are in `game\nand`.
+Start the same program to play again. Your saves are in `game\nand`. To update,
+extract the new version over the folder: the game is built again, and the
+saves and settings stay.
+
+The zip also carries a `recomplauncher.json`, so
+[RecompLauncher](https://recomplauncher.com) can set the game up from your disc
+image, show its settings and look after the saves.
 
 **Requirements:** Windows 10 or 11 (64 bits), a graphics card with OpenGL 4.5,
 and about 3 GB free while building. Windows may warn about an unknown
 publisher: the program is not signed.
 
+## Settings menu
+
+Press **Esc** in the game to open the menu. The game pauses behind it.
+
+| | Open it | Use it |
+|---|---|---|
+| Keyboard and mouse | Esc | Mouse, or arrows and Enter; Esc goes back |
+| Gamepad | Hold Start and Back for 1 second | D-pad or left stick; A (bottom button) confirms, B (right button) goes back |
+| Wii Remote | Hold + and - for 1 second | Point and press A; B goes back |
+
+| Channel | What is in it |
+|---|---|
+| Picture | Full screen, 16:9 or the whole ultrawide screen, internal resolution, texture filter, 60 Hz full screen, frames per second |
+| HDR | On or off, picture brightness, brightest point, highlights |
+| Controls | Every key and button, pointer and motion speed, stick dead zone, the defaults again |
+| Sound | Volume |
+| Language | The game's (English, French, Spanish) and the menu's (English, Portuguese) |
+
+Everything is kept in `game\settings.ini` and `game\keys.txt`. The picture's
+shape, the internal resolution and the game's language change when the game
+restarts: the menu has a button for it. Save first, as progress since the last
+save is lost.
+
 ## Controls
 
-An Xbox-style gamepad, or the keyboard and mouse, acts as the Wii Remote and
-Nunchuk.
+A real Wii Remote with its Nunchuk, an Xbox-style gamepad, or the keyboard and
+mouse.
 
 | | Gamepad (Xbox names) | Keyboard and mouse |
 |---|---|---|
@@ -64,9 +93,52 @@ Nunchuk.
 | Camera behind Mario (C) | LB | C |
 | Plus / Minus | Start / Back | Tab / Q |
 
-**Esc** pauses and **F11** is full screen. To change the controls, edit
-`game\keys.txt`, written at the first start (`build/keys.txt` when built from
-source).
+### A real Wii Remote
+
+The PC needs Bluetooth. No sensor bar is needed: the pointer comes from a
+**MotionPlus** (the add-on, or a Remote with it inside). Without one, use the
+mouse as the pointer.
+
+1. Open `Pair Wii Remote.exe` and press the red **SYNC** button inside the
+   Remote's battery cover. Once is enough: later, any button connects it. Do not
+   use Windows' own pairing, which asks for a PIN.
+2. With the game open, leave the Remote still on a table for about 3 seconds.
+3. Point at the middle of the screen and press **1** to centre the pointer.
+   Press it again whenever the pointer is off.
+
+A gamepad with a gyroscope (Switch Pro Controller, DualShock 4, DualSense) also
+moves the pointer as you turn it, and shaking it spins; press the right stick to
+centre. The menu turns that off, and sets how fast the pointer follows your hand.
+
+On a Nintendo gamepad A and B are the ones printed on it, as the game's screen
+shows them; the other buttons go by place.
+
+**Esc** opens the menu, where the controls can be changed, and **F11** is full
+screen. The same bindings are in `game\keys.txt`, a text file (`build/keys.txt`
+when built from source).
+
+## Picture
+
+The game is drawn at your screen's resolution, whatever the window's size, and
+keeps its 16:9 shape. Full screen (**F11**) sets
+the screen to 60 Hz, or a multiple of it, while you play: at 100 or 144 Hz the
+game's 60 frames a second would stutter slightly. With a strong graphics card,
+a higher internal resolution in the menu also smooths the edges.
+
+**Ultrawide.** *Picture shape: Fill the screen* widens the camera, so a 21:9 or
+32:9 monitor shows more of the world at the sides. The score and the menus keep
+their shape, in the middle.
+
+**HDR.** The game was made without HDR. This mode raises the small bright lights
+(stars, lava, sparkles) above plain white and leaves the rest as it was. Turn
+HDR on in Windows first (Win + Alt + B, with the game on that screen). It needs
+a graphics driver that shares pictures between OpenGL and Direct3D
+(`WGL_NV_DX_interop2`); without it the picture stays as before. If the screen
+flickers on the Windows desktop too, the cable or the port cannot carry the
+signal: try a lower refresh rate or an Ultra High Speed HDMI cable.
+
+The menu's choices can also be given for a start, after the program's name:
+`--fullscreen`, `--hdr`, `--aspect screen`, `--scale 6`, `--language fr`.
 
 ## Status
 
@@ -76,12 +148,14 @@ Station). Not verified yet:
 
 - anything past the start of Sky Station, including taking the first Power
   Star and saving progress;
-- a real gamepad (only a virtual one was used);
+- gamepads other than the Switch Pro Controller, which works, as does a real Wii
+  Remote with a Nunchuk and a MotionPlus;
 - AMD and Intel graphics cards;
+- ultrawide past the start of Sky Station;
 - disc images other than `.rvz`.
 
 Found a problem? Open an [issue](https://github.com/mpolizel/SMG2WiiRecomp/issues)
-and attach `game\log.txt`, or `setup-error.txt` if the build stopped.
+and attach `game\game.log`, or `setup-error.txt` if the build stopped.
 [docs/STATUS.md](docs/STATUS.md) has the details and the changes made to wiikit.
 
 ## Disc identity

@@ -1,2 +1,22 @@
 # Super Mario Galaxy 2: functions the port's layer (smg2.cpp) may replace,
 # beside wiikit's own (wiikit/runtime/hooks.txt).
+
+# the picture wider than 16:9 (--aspect screen)
+getScreenWidth__2MRFv
+fn_801117D0__13CameraContextCFv                    # the clipping volume's 812 / height
+getSafetyFrameWidth__2MRFv
+getSafetyFrameLeft__2MRFv
+getSafetyFrameRight__2MRFv
+convertFrameBufferPosToScreenPos__2MRFPQ29JGeometry8TVec2<f>RCQ29JGeometry8TVec2<f>
+convertScreenPosToFrameBufferPos__2MRFPQ29JGeometry8TVec2<f>RCQ29JGeometry8TVec2<f>
+convertScreenPosToLayoutPos__2MRFPQ29JGeometry8TVec2<f>RCQ29JGeometry8TVec2<f>
+convertLayoutPosToScreenPos__2MRFPQ29JGeometry8TVec2<f>RCQ29JGeometry8TVec2<f>
+setupDrawForNW4RLayout__2MRFf
+draw__16HomeButtonLayoutCFv
+calcAndSetBaseMtx__13StoryBookDemoFv
+appear__20ScenarioSelectLayoutFv
+init__14OpeningDemoObjFRC12JMapInfoIter
+getHBMKPadData__2MRFP11HBMKPadDatal
+C_MTXOrtho
+DrawSelf__Q34nw4r3lyt7PictureFRCQ34nw4r3lyt8DrawInfo
+DrawSelf__Q36nw4hbm3lyt7PictureFRCQ36nw4hbm3lyt8DrawInfo

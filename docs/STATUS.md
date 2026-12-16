@@ -1,18 +1,24 @@
 # Status
 
-## 0.0.1rc (2026-12-14)
+## 0.0.2rc (2026-12-16)
 
 Works: boot, strap and title screens, save file created, file select, the
 storybook prologue, the festival field, the Luma and the spin, Bowser's
 attack, the castle square (the Lumas freed from their crystals, the Launch
 Star), the flight, the galaxy select, and the first galaxy (Sky Station): its
 intro, walking around Yoshi's house, a Goomba, a death and the restart. About
-60 frames a second at internal resolution x1 (RTX 5070).
+60 frames a second at internal resolution x6 on the title screen (RTX 5070).
 
 Controls: keyboard and mouse, or a gamepad, as the Remote and the Nunchuk
 (README). Checked with a virtual gamepad (`WIIKIT_VPAD`): with no input Mario
 stands still, with the stick he walks both ways, jumps, crouches, and spins at
 every shake 2 s apart.
+
+A real Wii Remote (`wiimote.cpp`, 2026-12-16): RVL-CNT-01 with a MotionPlus and a
+Nunchuk over Windows' Bluetooth, about 100 reports a second. Played by hand:
+buttons, stick, pointer, spin and rumble. The gyroscopes' scale and signs were
+checked against gravity through 12 s of turns. `tools/wiimote-pair.cpp` pairs it;
+`tools/wiimote-test.cpp` shows what is read; `WIIKIT_WIIMOTE=0` leaves it alone.
 
 Sound: voices (ADPCM, PCM), volumes, surround encoded in stereo and reverb are
 mixed in `jaudio.cpp`, written from a disassembly of the game's DSP micro-code
@@ -23,10 +29,35 @@ music follows its .ast for 40 s, channels in place, matching up to 0.99; 18 of
 Nobody has listened to it yet. Silent: formats 32 and 33 (PCM in main memory;
 not seen so far).
 
+The menu (`menu.cpp`, `settings.cpp`): drawn by the runtime over the stopped game,
+with a system font through GDI. Checked on silent runs with a virtual pad: every
+page, a button bound again with its conflict removed, the settings kept.
+
+Ultrawide (`smg2.cpp`, `install_wide`; `--aspect 43:18` for tests): the camera, the
+clipping, the screen positions and the layouts. Pictures exactly as wide as the
+screen stretch, every other one keeps its shape in the 16:9 middle. Checked from
+the strap screen to Sky Station. Not checked: the telescope, the world map, game over.
+
+HDR (`hdr.cpp`): the last pass draws to a half-float texture shared with Direct3D 11,
+shown by an scRGB swap chain in a child window. Highlights rise only where their
+surroundings are not bright, so white pages do not glare. `WIIKIT_HDR_TEST=1` with
+`--dump` writes and measures what goes out: plain white stayed at 200 nits, lights
+reached 440.
+
+While the menu is open the game's sound fades out (`audio_hold`): the stopped game left
+the AI repeating its last blocks. On a recording: 9 s of silence, no step at its ends.
+
+Known: in full screen about one frame a second is shown late (33 ms between two
+presents), with and without HDR; not in a window. `WIIKIT_PERF=1` tells the longest
+time of each part of the loop. The cause is not known yet.
+
 Not yet:
 - Past the start of Sky Station: not played (the first Power Star and on).
 - The game has not saved the progress of any test yet (it saves at a Power Star).
-- A real gamepad: not tried, only the virtual one. The second player's Remote.
+- Gamepads other than the Switch Pro Controller (played by hand over Bluetooth on
+  2026-12-16, with its motion: `pad_sensor`). The second player's Remote.
+- A Remote without a MotionPlus, with one inside, or with a sensor bar (its
+  camera is left off); its speaker.
 
 ## The Windows package (`packaging/windows`)
 

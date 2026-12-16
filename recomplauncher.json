@@ -1,0 +1,343 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Super Mario Galaxy 2 Recomp",
+  "repo": "mpolizel/SMG2WiiRecomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your Super Mario Galaxy 2 disc image, USA (SB4E01): .rvz, .iso, .wbfs or .wia",
+      "help": "Only the American disc works for now.",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "rvz",
+            "iso",
+            "wbfs",
+            "wia"
+          ]
+        }
+      ],
+      "check": {
+        "ids": [
+          "SB4E01"
+        ]
+      }
+    }
+  ],
+  "prepare": {
+    "program": [
+      "SMG2WiiRecomp.exe"
+    ],
+    "args": [
+      "--prepare",
+      "--game={input:game}"
+    ],
+    "label": "Builds the game from your disc (a few minutes)",
+    "done": [
+      "{install}/game/wiiboot.exe",
+      "{install}/game/built.txt"
+    ],
+    "keeps_copy": true
+  },
+  "start": {
+    "program": [
+      "SMG2WiiRecomp.exe"
+    ]
+  },
+  "saves": [
+    "{install}/game/nand/title",
+    "{install}/game/settings.ini",
+    "{install}/game/keys.txt"
+  ],
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{install}/game/settings.ini"
+        }
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "id": "fullscreen",
+      "label": "Full screen",
+      "group": "Picture",
+      "help": "F11 switches it in the game.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "Fullscreen": "Off"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "Fullscreen": "On"
+          }
+        }
+      ],
+      "defaults": {
+        "Fullscreen": "Off"
+      }
+    },
+    {
+      "id": "wide",
+      "label": "Fill an ultrawide screen",
+      "group": "Picture",
+      "help": "Shows more of the world at the sides instead of black bars. Off is the original 16:9.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "Wide Picture": "Off"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "Wide Picture": "On"
+          }
+        }
+      ],
+      "defaults": {
+        "Wide Picture": "Off"
+      }
+    },
+    {
+      "id": "scale",
+      "label": "Internal resolution",
+      "group": "Picture",
+      "help": "What the game draws at. Above your screen's, it smooths the edges and asks more of the graphics card.",
+      "choices": [
+        {
+          "label": "Automatic",
+          "set": {
+            "Internal Resolution": "0"
+          }
+        },
+        {
+          "label": "480p (original)",
+          "set": {
+            "Internal Resolution": "1"
+          }
+        },
+        {
+          "label": "960p",
+          "set": {
+            "Internal Resolution": "2"
+          }
+        },
+        {
+          "label": "1440p",
+          "set": {
+            "Internal Resolution": "3"
+          }
+        },
+        {
+          "label": "1920p",
+          "set": {
+            "Internal Resolution": "4"
+          }
+        },
+        {
+          "label": "2880p",
+          "set": {
+            "Internal Resolution": "6"
+          }
+        },
+        {
+          "label": "3840p",
+          "set": {
+            "Internal Resolution": "8"
+          }
+        }
+      ],
+      "defaults": {
+        "Internal Resolution": "0"
+      }
+    },
+    {
+      "id": "filter",
+      "label": "Texture filter",
+      "group": "Picture",
+      "help": "Keeps the ground and the walls sharp into the distance.",
+      "choices": [
+        {
+          "label": "Original",
+          "set": {
+            "Texture Filter": "1"
+          }
+        },
+        {
+          "label": "4x",
+          "set": {
+            "Texture Filter": "4"
+          }
+        },
+        {
+          "label": "8x",
+          "set": {
+            "Texture Filter": "8"
+          }
+        },
+        {
+          "label": "16x",
+          "set": {
+            "Texture Filter": "16"
+          }
+        }
+      ],
+      "defaults": {
+        "Texture Filter": "16"
+      }
+    },
+    {
+      "id": "hdr",
+      "label": "HDR",
+      "group": "Picture",
+      "help": "Brighter stars, lava and light. Needs a screen with HDR turned on in Windows.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "HDR": "Off"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "HDR": "On"
+          }
+        }
+      ],
+      "defaults": {
+        "HDR": "Off"
+      }
+    },
+    {
+      "id": "smooth",
+      "label": "Smooth full screen",
+      "group": "Picture",
+      "help": "Sets the monitor to 60 Hz, or a multiple, while the game fills the screen.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "Smooth Fullscreen": "Off"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "Smooth Fullscreen": "On"
+          }
+        }
+      ],
+      "defaults": {
+        "Smooth Fullscreen": "On"
+      },
+      "advanced": true
+    },
+    {
+      "id": "fps",
+      "label": "Show frames per second",
+      "group": "Picture",
+      "help": "A small count in the corner.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "Show FPS": "Off"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "Show FPS": "On"
+          }
+        }
+      ],
+      "defaults": {
+        "Show FPS": "Off"
+      },
+      "advanced": true
+    },
+    {
+      "id": "volume",
+      "label": "Volume",
+      "group": "Sound and language",
+      "slider": {
+        "key": "Volume",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "Volume": "100"
+      }
+    },
+    {
+      "id": "language",
+      "label": "Game language",
+      "group": "Sound and language",
+      "help": "The languages on the American disc.",
+      "choices": [
+        {
+          "label": "English",
+          "set": {
+            "Game Language": "en"
+          }
+        },
+        {
+          "label": "French",
+          "set": {
+            "Game Language": "fr"
+          }
+        },
+        {
+          "label": "Spanish",
+          "set": {
+            "Game Language": "es"
+          }
+        }
+      ],
+      "defaults": {
+        "Game Language": "en"
+      }
+    }
+  ],
+  "folders": {
+    "game": [
+      {
+        "path": "{install}/game"
+      }
+    ],
+    "logs": [
+      {
+        "path": "{install}/game"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "id": "game",
+      "label": "Open Game Folder",
+      "open": "game"
+    }
+  ],
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": {
+        "opengl": "4.5"
+      }
+    }
+  }
+}
