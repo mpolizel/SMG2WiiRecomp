@@ -41,9 +41,7 @@ but no game data. Nothing else needs to be installed. On first run:
 3. The game is built on your PC, once: about a minute on a fast PC, several on
    others. Then it opens.
 
-Start the same program to play again. Your saves are in `game\nand`. To update,
-extract the new version over the folder: the game is built again, and the
-saves and settings stay.
+Start the same program to play again. Your saves are in `game\nand`.
 
 The zip also carries a `recomplauncher.json`, so
 [RecompLauncher](https://recomplauncher.com) can set the game up from your disc
@@ -52,6 +50,28 @@ image, show its settings and look after the saves.
 **Requirements:** Windows 10 or 11 (64 bits), a graphics card with OpenGL 4.5,
 and about 3 GB free while building. Windows may warn about an unknown
 publisher: the program is not signed.
+
+### Updates
+
+When there is a newer version, the game says so for a few seconds at the start.
+Open the menu (**Esc**, or HOME on a Wii Remote) and choose **New version!** to
+read what changed and update from there: it is downloaded, the game is built
+again without asking for the disc, and it opens. Save first, as progress since
+the last save is lost.
+
+- Saves, settings and keys stay. A copy of them is put in `save-backups` before
+  each update.
+- If the new version cannot be built on your PC, you can go back to the one you
+  had.
+- **Skip this version** stops the notice for that version, and **Tell me at the
+  start: Off** stops looking at the start.
+
+Looking for a version asks GitHub for this project's list of releases; nothing
+about you or your game is sent. Started by RecompLauncher, the game does not
+look: RecompLauncher keeps it up to date.
+
+From 0.0.3rc or older, which cannot update themselves, extract the new version
+over the folder once; saves and settings stay there too.
 
 ## Settings menu
 
@@ -70,6 +90,7 @@ Press **Esc** in the game to open the menu. The game pauses behind it.
 | Controls | Connecting a Wii Remote, every key and button, pointer and motion speed, stick dead zone, the defaults again |
 | Sound | Volume |
 | Language | The game's (English, French, Spanish) and the menu's (English, Portuguese) |
+| Updates | The button at the bottom right: newer versions |
 
 Everything is kept in `game\settings.ini` and `game\keys.txt`. The picture's
 shape, the internal resolution and the game's language change when the game

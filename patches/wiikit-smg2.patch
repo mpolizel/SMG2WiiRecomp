@@ -895,10 +895,10 @@ index 0000000..c07fc1f
 +void jaudio_receive(uint32_t mail);
 diff --git a/runtime/menu.cpp b/runtime/menu.cpp
 new file mode 100644
-index 0000000..9146e98
+index 0000000..3ea298f
 --- /dev/null
 +++ b/runtime/menu.cpp
-@@ -0,0 +1,787 @@
+@@ -0,0 +1,958 @@
 +// wiikit runtime — the port's menu (menu.h): channels on a light screen, a bar
 +// with the clock, lists of settings. All of it is drawn here, from rounded
 +// boxes, and no picture or font is shipped.
@@ -906,6 +906,7 @@ index 0000000..9146e98
 +#include "gl.h"
 +#include "rt.h"
 +#include "settings.h"
++#include "update.h"
 +#include "wiimote.h"
 +#include "wiipair.h"
 +#include <SDL3/SDL.h>
@@ -1140,7 +1141,7 @@ index 0000000..9146e98
 +}
 +
 +// ---- the menu ---------------------------------------------------------------------------------
-+enum Page { HOME, PICTURE, HDR, CONTROLS, KEYS, PADS, SOUND, LANGUAGE, ASK_RESTART, ASK_QUIT, REMOTE };
++enum Page { HOME, PICTURE, HDR, CONTROLS, KEYS, PADS, SOUND, LANGUAGE, ASK_RESTART, ASK_QUIT, REMOTE, UPDATES, ASK_UPDATE };
 +struct Row {
 +    std::string name, value, about;
 +    std::function<void(int)> change;                 // -1 or +1: a choice
@@ -1385,13 +1386,20 @@ index 0000000..9146e98
 +                                                            {"Sound", "Som"}, {"Language", "Idioma"}, {"Restart", "Reiniciar"}, {"Quit", "Sair do jogo"}};
 +    constexpr float tw = 246, th = 196, gap = 22;
 +    float x0 = (W - 4 * tw - 3 * gap) / 2, y0 = (H - 130 - 2 * th - gap) / 2;
-+    if (in.dx) focus = focus / 4 * 4 + (focus % 4 + in.dx + 4) % 4;
-+    if (in.dy) focus = (focus + 4) % 8;
++    if (in.dx && focus < 8) focus = focus / 4 * 4 + (focus % 4 + in.dx + 4) % 4;
++    const UpdateInfo up = update_info();
++    const bool ups = up.state != UpdateState::Off;
++    if (in.dy) {                                                     // the two rows, and Updates under them
++        int rows = ups ? 3 : 2, row = (focus / 4 + in.dy + rows) % rows;
++        focus = row == 2 ? 8 : focus == 8 ? row * 4 + 3 : row * 4 + focus % 4;
++    }
 +    int hit = -1;
 +    for (int i = 0; i < 8; ++i) {
 +        float x = x0 + (float)(i % 4) * (tw + gap), y = y0 + (float)(i / 4) * (th + gap);
 +        if (over(x, y, tw, th)) { hit = i; if (at.moved) focus = i; }
 +    }
++    const float ux = W - 300, uy = H - 88, uw = 262;
++    if (ups && over(ux, uy, uw, 52)) { hit = 8; if (at.moved) focus = 8; }
 +    home_focus = focus;
 +    for (int i = 0; i < 8; ++i) {
 +        float x = x0 + (float)(i % 4) * (tw + gap), y = y0 + (float)(i / 4) * (th + gap);
@@ -1403,6 +1411,10 @@ index 0000000..9146e98
 +        text(T(names[i].en, names[i].pt), x + tw / 2, y + th - 34, 24, INK, 1, tw - 24);
 +    }
 +    bar();
++    if (ups) {
++        pill(up.newer.empty() ? T("Updates", "Atualizações") : T("New version!", "Nova versão!"), ux, uy, uw, focus == 8);
++        if (!up.newer.empty()) { box(ux + uw - 22, uy - 7, 24, 24, 12, rgb(0xF0712C)); text("1", ux + uw - 10, uy + 4, 16, WHITE, 1); }
++    }
 +    if (pending()) text(T("Some changes wait for a restart.", "Algumas mudanças esperam o reinício."), W / 2, 36, 19, SOFT, 1);
 +    int go_to = in.click ? hit : in.ok ? focus : -1;
 +    if (in.back) result = MenuResult::Resume;
@@ -1415,24 +1427,154 @@ index 0000000..9146e98
 +    case 5: go(LANGUAGE); break;
 +    case 6: go(ASK_RESTART); break;
 +    case 7: go(ASK_QUIT); break;
++    case 8: go(UPDATES); focus = 3; break;
 +    default: break;
 +    }
 +}
 +
++// ---- newer versions (update.h) ---------------------------------------------------------------
++bool installing = false;                             // "Update now" was chosen: install as soon as it is here
++void update_now() {
++    installing = true;
++    if (update_info().state == UpdateState::Idle) update_download();
++}
++
++// Markdown to lines no wider than `width`: titles, "- " as a dot, the other marks left out.
++struct Line { std::string s; bool title, dot; };
++std::vector<Line> lines_of(const std::vector<UpdateRelease>& all, float size, float width) {
++    std::vector<Line> out;
++    for (auto& r : all) {
++        if (!out.empty()) out.push_back({"", false, false});
++        out.push_back({T("Version ", "Versão ") + r.tag, true, false});
++        for (size_t p = 0; p < r.notes.size();) {
++            size_t e = std::min(r.notes.find('\n', p), r.notes.size());
++            std::string l = r.notes.substr(p, e - p), c;
++            p = e + 1;
++            bool title = !l.empty() && l[0] == '#', dot = l.compare(0, 2, "- ") == 0;
++            l.erase(0, title ? l.find_first_not_of("# ") : dot ? 2 : 0);
++            for (size_t i = 0; i < l.size(); ++i) {
++                if (l[i] == '`' || l[i] == '\r') continue;
++                if (l[i] == '*' && i + 1 < l.size() && l[i + 1] == '*') { ++i; continue; }
++                if (l[i] == '[') {                               // [words](address)
++                    size_t b = l.find("](", i), z = b == std::string::npos ? b : l.find(')', b);
++                    if (z != std::string::npos) { c += l.substr(i + 1, b - i - 1); i = z; continue; }
++                }
++                c += l[i];
++            }
++            if (c.empty()) { if (!out.back().s.empty()) out.push_back({"", false, false}); continue; }
++            std::string now;
++            for (size_t a = 0; a < c.size();) {
++                size_t b = std::min(c.find(' ', a), c.size());
++                std::string w = c.substr(a, b - a), t = now.empty() ? w : now + " " + w;
++                if (!now.empty() && text_width(t, size) > width) { out.push_back({now, title, dot}); dot = false; t = w; }
++                now = t;
++                a = b + 1;
++            }
++            out.push_back({now, title, dot});
++        }
++        while (!out.empty() && out.back().s.empty()) out.pop_back();
++    }
++    return out;
++}
++
++void updates(const MenuInput& in) {
++    const UpdateInfo u = update_info();
++    const float w = std::min(W - 80, 1120.0f), x = (W - w) / 2, top = 106, h = H - 138 - top - 22;
++    const bool newer = !u.newer.empty(), busy = u.state != UpdateState::Idle && u.state != UpdateState::Ready;
++    text(T("Updates", "Atualizações"), x + 6, 50, 36, INK);
++    text(T("Installed: ", "Instalada: ") + u.version, x + w - 6, 52, 18, SOFT, 2);
++    draw(BOX, x, 84, w, 3, BLUE, BLUE, 1.5f);
++    draw(SHADOW, x, top + 2, w, h, {0, 0, 0, 0.12f}, {0, 0, 0, 0.12f}, 20, 0, {}, 7);
++    draw(BOX, x, top, w, h, WHITE, rgb(0xF5F7F8), 20, 2, LINE);
++
++    const char* wrong = nullptr;
++    switch (u.error) {
++    case UpdateError::Offline: wrong = T("Could not look for a newer version. Is the internet working?", "Não deu para procurar versões novas. A internet está funcionando?"); break;
++    case UpdateError::Download: wrong = T("The download stopped. Try again.", "O download parou no meio. Tente de novo."); break;
++    case UpdateError::Damaged: wrong = T("The file arrived damaged and was not installed. Try again.", "O arquivo chegou danificado e não foi instalado. Tente de novo."); break;
++    case UpdateError::Disk: wrong = T("Could not write to the game's folder. About 3 GB free are needed.", "Não deu para gravar na pasta do jogo. São precisos uns 3 GB livres."); break;
++    default: break;
++    }
++    if (wrong) installing = false;
++    const float middle = top + h / 2;
++    if (u.state == UpdateState::Downloading || u.state == UpdateState::Unpacking || u.state == UpdateState::Ready) {
++        char b[64];
++        std::snprintf(b, sizeof b, T("Downloading... %d%%", "Baixando... %d%%"), (int)(u.part * 100));
++        const bool down = u.state == UpdateState::Downloading;
++        text(down ? std::string(b) : std::string(u.state == UpdateState::Ready ? T("Ready to install", "Pronta para instalar") : T("Unpacking...", "Descompactando...")), W / 2, middle - 50, 30, INK, 1);
++        box(x + 120, middle - 8, w - 240, 16, 8, rgb(0xDDE3E7));
++        box(x + 120, middle - 8, std::max(16.0f, (w - 240) * (down ? u.part : 1)), 16, 8, BLUE);
++        text(T("If you go back to the game now, the download goes on: come back here to install it.",
++               "Se voltar ao jogo agora, o download continua: depois, volte aqui para instalar."), W / 2, middle + 44, 20, SOFT, 1, w - 60);
++    } else if (wrong || !newer) {
++        text(wrong ? wrong : u.state == UpdateState::Checking ? T("Looking for a newer version...", "Procurando versão nova...")
++             : u.checked ? T("This is the newest version.", "Esta é a versão mais nova.") : T("Choose Check now to look for a newer version.", "Escolha Procurar agora para ver se há versão nova."),
++             W / 2, middle, 26, INK, 1, w - 60);
++    } else {
++        constexpr float size = 19, lh = 29;
++        static std::vector<Line> lines;
++        static std::string made;
++        static float scroll_to = 0;
++        std::string key = u.newer[0].tag + std::to_string(u.newer.size()) + (portuguese() ? "p" : "e") + std::to_string(pw) + "x" + std::to_string(ph);
++        if (key != made) { made = key; lines = lines_of(u.newer, size, w - 110); scroll_to = 0; }
++        const float room = h - 36, full = (float)lines.size() * lh, most = std::max(0.0f, std::ceil((full - room) / lh) * lh);
++        scroll_to = std::clamp(scroll_to + ((float)in.dy * 3 - std::round(in.wheel * 3)) * lh, 0.0f, most);
++        for (size_t i = 0; i < lines.size(); ++i) {
++            float y = top + 18 + (float)i * lh - scroll_to;
++            if (y < top + 17 || y + lh > top + 19 + room) continue;
++            if (lines[i].dot) box(x + 34, y + lh / 2 - 3, 7, 7, 3.5f, BLUE);
++            text(lines[i].s, x + (lines[i].title ? 28.0f : 54.0f), y + lh / 2, lines[i].title ? size + 2 : size, lines[i].title ? rgb(0x1B9CCB) : INK, 0, w - 90);
++        }
++        if (most > 0) {
++            const float thumb = room * room / (room + most);
++            box(x + w - 18, top + 18, 7, room, 3.5f, rgb(0xE1E6E9));
++            box(x + w - 18, top + 18 + scroll_to / most * (room - thumb), 7, thumb, 3.5f, BLUE);
++        }
++    }
++
++    draw(BOX, 0, H - 138, W, 138, rgb(0xEEF1F3), rgb(0xCBD2D7), 0);
++    draw(BOX, 0, H - 138, W, 3, BLUE, BLUE);
++    // Back, the look at the start, skip, and the one that matters
++    const float by = H - 72, bw = 290, gap = 16;
++    const bool skipped = newer && g_settings.skipped == u.newer[0].tag;
++    const struct { float x, w; std::string s; bool on; } b[4] = {
++        {x, 170, T("Back", "Voltar"), true},
++        {x + w - 3 * bw - 2 * gap, bw, std::string(T("Tell me at the start: ", "Avisar ao abrir: ")) + (g_settings.updates ? T("On", "Sim") : T("Off", "Não")), true},
++        {x + w - 2 * bw - gap, bw, T("Skip this version", "Pular esta versão"), newer && !busy && !skipped},
++        {x + w - bw, bw, newer ? T("Update now", "Atualizar agora") : T("Check now", "Procurar agora"), !busy}};
++    if (in.dx) for (int i = focus + in.dx; i >= 0 && i < 4; i += in.dx) if (b[i].on) { focus = i; break; }
++    int hit = -1;
++    for (int i = 0; i < 4; ++i)
++        if (b[i].on && over(b[i].x, by, b[i].w, 52)) { hit = i; if (at.moved) focus = i; }
++    // while it works its button is away: the choice waits for it there, and does nothing
++    for (int i = 0; i < 4; ++i) if (b[i].on) pill(b[i].s, b[i].x, by, b[i].w, focus == i);
++    if (installing && u.state == UpdateState::Ready) { result = MenuResult::Update; return; }
++    if (in.back) { installing = false; go(HOME); return; }
++    const int chosen = in.click ? hit : in.ok && b[focus].on ? focus : -1;
++    if (chosen == 0) { installing = false; go(HOME); }
++    else if (chosen == 1) { g_settings.updates = !g_settings.updates; settings_save(); }
++    else if (chosen == 2) { g_settings.skipped = u.newer[0].tag; settings_save(); go(HOME); }
++    else if (chosen == 3 && newer) go(ASK_UPDATE);
++    else if (chosen == 3) update_check();
++}
++
 +void ask(const MenuInput& in) {
-+    bool quit = page == ASK_QUIT;
++    const bool quit = page == ASK_QUIT, update = page == ASK_UPDATE;
 +    float w = 720, h = 300, x = (W - w) / 2, y = (H - h) / 2 - 20;
 +    draw(SHADOW, x, y + 8, w, h, {0, 0, 0, 0.2f}, {0, 0, 0, 0.2f}, 30, 0, {}, 18);
 +    draw(BOX, x, y, w, h, WHITE, rgb(0xEEF2F4), 30, 4, BLUE);
-+    text(quit ? T("Quit the game?", "Sair do jogo?") : T("Restart the game?", "Reiniciar o jogo?"), W / 2, y + 78, 34, INK, 1);
-+    text(T("What you have not saved is lost.", "O que você não salvou se perde."), W / 2, y + 130, 22, SOFT, 1);
++    text(update ? T("Update now?", "Atualizar agora?") : quit ? T("Quit the game?", "Sair do jogo?") : T("Restart the game?", "Reiniciar o jogo?"), W / 2, y + 78, 34, INK, 1);
++    text(T("What you have not saved is lost.", "O que você não salvou se perde."), W / 2, y + (update ? 122 : 130), 22, SOFT, 1);
++    if (update) text(T("The game closes, is built again and opens. Your saves and settings stay.",
++                       "O jogo fecha, é montado de novo e abre. Seus saves e configurações ficam."), W / 2, y + 156, 19, SOFT, 1, w - 50);
 +    if (in.dx) focus ^= 1;
 +    bool a = over(x + 60, y + 200, 280, 52), b = over(x + w - 340, y + 200, 280, 52);
 +    if (at.moved && a) focus = 0;
 +    if (at.moved && b) focus = 1;
 +    pill(T("No", "Não"), x + 60, y + 200, 280, focus == 0);
 +    pill(T("Yes", "Sim"), x + w - 340, y + 200, 280, focus == 1);
-+    if (in.back || (in.click && a) || (in.ok && focus == 0)) go(HOME);
++    if (in.back || (in.click && a) || (in.ok && focus == 0)) { go(update ? UPDATES : HOME); if (update) focus = 3; }
++    else if (update && ((in.click && b) || (in.ok && focus == 1))) { update_now(); go(UPDATES); focus = 3; }
 +    else if ((in.click && b) || (in.ok && focus == 1)) result = quit ? MenuResult::Quit : MenuResult::Restart;
 +}
 +
@@ -1652,10 +1794,11 @@ index 0000000..9146e98
 +    at = {in.x / K, in.y / K, in.pointer && by_pointer, in.moved};
 +    background();
 +    if (page == HOME) home(in);
-+    else if (page == ASK_QUIT || page == ASK_RESTART) { bar(); ask(in); }
++    else if (page == ASK_QUIT || page == ASK_RESTART || page == ASK_UPDATE) { bar(); ask(in); }
++    else if (page == UPDATES) updates(in);
 +    else if (page == REMOTE) remote(in);
 +    else list(in);
-+    if (in.close) { pair_cancel(); result = MenuResult::Resume; }
++    if (in.close) { pair_cancel(); installing = false; result = MenuResult::Resume; }
 +    if (at.on) {
 +        draw(HAND, at.x - 16, at.y - 4, 52, 60, {0, 0, 0, 0.22f}, {0, 0, 0, 0.22f});
 +        draw(HAND, at.x - 20, at.y - 9, 52, 60, WHITE, rgb(0xE6F5FB), 0, 3, rgb(0x2E7FA5));
@@ -1663,6 +1806,34 @@ index 0000000..9146e98
 +    for (auto i = labels.begin(); i != labels.end();)                // text not seen for a while
 +        if (i->second.used + 600 < frame_no) { if (i->second.tex) glDeleteTextures(1, &i->second.tex); i = labels.erase(i); } else ++i;
 +    return result;
++}
++
++void menu_notice(int w, int h) {
++    static Uint64 since = 0, next = 0;
++    static std::string tag;
++    static bool told = false;
++    const Uint64 now = SDL_GetTicks();
++    if (tag.empty()) {
++        if (told || now < next) return;
++        next = now + 500;
++        const UpdateInfo u = update_info();
++        if (u.state == UpdateState::Off || !g_settings.updates) { told = true; return; }
++        if (!u.checked) return;
++        told = true;
++        if (u.newer.empty() || u.newer[0].tag == g_settings.skipped || !fonts()) return;
++        tag = u.newer[0].tag;
++        since = now;
++    }
++    const float t = (float)(now - since) / 1000, a = std::clamp(std::min(t * 4, (12 - t) * 2), 0.0f, 1.0f);
++    if (t > 12) { tag.clear(); return; }
++    if (!begin(w, h)) return;
++    ++frame_no;
++    constexpr float bw = 520, bh = 88;
++    const float x = W - (bw + 28) * a, y = 28;
++    draw(SHADOW, x, y + 4, bw, bh, {0, 0, 0, 0.3f * a}, {0, 0, 0, 0.3f * a}, 20, 0, {}, 12);
++    draw(BOX, x, y, bw, bh, rgb(0xFFFFFF, a), rgb(0xEEF2F4, a), 20, 3.5f, rgb(0x34BEED, a));
++    text(T("New version: ", "Nova versão: ") + tag, x + 24, y + 30, 23, rgb(0x5A5F66, a), 0, bw - 48);
++    text(T("Open the menu to update: Esc, or HOME on a Wii Remote", "Abra o menu para atualizar: Esc, ou HOME no Wii Remote"), x + 24, y + 60, 16, rgb(0x8C939B, a), 0, bw - 48);
 +}
 +
 +void menu_text(const std::string& s, float x, float y, float size, int w, int h) {
@@ -1688,10 +1859,10 @@ index 0000000..9146e98
 +}
 diff --git a/runtime/menu.h b/runtime/menu.h
 new file mode 100644
-index 0000000..3d0f565
+index 0000000..6377cb9
 --- /dev/null
 +++ b/runtime/menu.h
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,38 @@
 +// wiikit runtime — the port's menu (Esc): the picture, the sound, the
 +// controls. Drawn with OpenGL over the paused game; its text comes from a
 +// font of the system (Windows only: elsewhere menu_ready says no).
@@ -1721,13 +1892,14 @@ index 0000000..3d0f565
 +    float hdr_peak = 0, hdr_white = 0;
 +    std::function<void(MenuHost&)> refresh;  // the display's fields, again
 +};
-+enum class MenuResult { Stay, Resume, Restart, Quit };
++enum class MenuResult { Stay, Resume, Restart, Quit, Update };   // Update: end with UPDATE_EXIT, the launcher installs it
 +bool menu_ready();                           // false: no menu here
 +void menu_open(const MenuHost& host);
 +int  menu_capture();                         // -1, or the section a key is wanted for
 +// One frame, into the bound framebuffer of w x h pixels, all of it.
 +MenuResult menu_frame(const MenuInput& in, int w, int h);
 +void menu_restart();                         // the same command again, or exit code 75 for a launcher that does it (WIIKIT_LAUNCHER)
++void menu_notice(int w, int h);              // over the game, for a few seconds: there is a newer version
 +void menu_text(const std::string& text, float x, float y, float size, int w, int h);   // over the game, white
 diff --git a/runtime/rso.cpp b/runtime/rso.cpp
 index b65dca0..153bca9 100644
@@ -1775,7 +1947,7 @@ index daf73d5..d00042d 100644
  // A block the AI DMA starts playing: frames of big-endian 16-bit stereo,
  // right then left, as the Wii's AI reads them.
 diff --git a/runtime/runtime.cmake b/runtime/runtime.cmake
-index 1f97bc4..62fefbb 100644
+index 1f97bc4..f1a2201 100644
 --- a/runtime/runtime.cmake
 +++ b/runtime/runtime.cmake
 @@ -10,8 +10,8 @@ set(_rt ${CMAKE_CURRENT_LIST_DIR})
@@ -1785,7 +1957,7 @@ index 1f97bc4..62fefbb 100644
 -            ${_rt}/disc.cpp ${_rt}/boot.cpp ${_rt}/wpad.cpp ${_rt}/ax.cpp ${_rt}/audio.cpp
 -            ${_rt}/video.cpp ${_rt}/gxshader.cpp ${_rt}/gxtex.cpp)
 +            ${_rt}/disc.cpp ${_rt}/boot.cpp ${_rt}/wpad.cpp ${_rt}/wiimote.cpp ${_rt}/wiipair.cpp ${_rt}/ax.cpp ${_rt}/jaudio.cpp ${_rt}/audio.cpp
-+            ${_rt}/video.cpp ${_rt}/hdr.cpp ${_rt}/menu.cpp ${_rt}/settings.cpp ${_rt}/gxshader.cpp ${_rt}/gxtex.cpp)
++            ${_rt}/video.cpp ${_rt}/hdr.cpp ${_rt}/menu.cpp ${_rt}/settings.cpp ${_rt}/update.cpp ${_rt}/gxshader.cpp ${_rt}/gxtex.cpp)
  find_package(SDL3 REQUIRED CONFIG)
  target_link_libraries(wiikit_hw PUBLIC SDL3::SDL3)
  foreach(t wiikit_core wiikit_stub wiikit_hw)
@@ -1797,10 +1969,10 @@ index 1f97bc4..62fefbb 100644
  endif()
 diff --git a/runtime/settings.cpp b/runtime/settings.cpp
 new file mode 100644
-index 0000000..661e88e
+index 0000000..918ee5f
 --- /dev/null
 +++ b/runtime/settings.cpp
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,64 @@
 +// wiikit runtime — the settings file (settings.h): "name = value" lines.
 +#include "settings.h"
 +#include "rt.h"
@@ -1824,6 +1996,8 @@ index 0000000..661e88e
 +    {"HDR Peak", nullptr, &g_settings.hdr_peak, nullptr, 0, 4000},
 +    {"HDR Highlights", nullptr, &g_settings.hdr_gain, nullptr, 0, 100},
 +    {"Volume", nullptr, &g_settings.volume, nullptr, 0, 100},
++    {"Check For Updates", &g_settings.updates, nullptr, nullptr, 0, 0},
++    {"Skipped Version", nullptr, nullptr, &g_settings.skipped, 0, 0},
 +    {"Game Language", nullptr, nullptr, &g_settings.language, 0, 0},
 +    {"Menu Language", nullptr, nullptr, &g_settings.ui, 0, 0},
 +};
@@ -1847,7 +2021,7 @@ index 0000000..661e88e
 +            if (name != i.name) continue;
 +            if (i.b) *i.b = v == "On";
 +            if (i.i) *i.i = std::clamp(std::atoi(v.c_str()), i.lo, i.hi);
-+            if (i.s) *i.s = v.substr(0, 8);
++            if (i.s) *i.s = v.substr(0, 16);
 +        }
 +    }
 +    std::fclose(f);
@@ -1865,10 +2039,10 @@ index 0000000..661e88e
 +}
 diff --git a/runtime/settings.h b/runtime/settings.h
 new file mode 100644
-index 0000000..19ffc97
+index 0000000..1df4795
 --- /dev/null
 +++ b/runtime/settings.h
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,24 @@
 +// wiikit runtime — what the player sets in the menu (menu.h), kept in a text
 +// file beside the key file. The command line has the last word for a run.
 +#pragma once
@@ -1885,17 +2059,382 @@ index 0000000..19ffc97
 +    int hdr_white = 0, hdr_peak = 0;         // nits; 0: what Windows and the display say
 +    int hdr_gain = 60;                       // highlights, percent of the display's headroom
 +    int volume = 100;
++    bool updates = true;                     // look for a newer version at the start (update.h)
++    std::string skipped;                     // the version the player does not want to hear of
 +    std::string language;                    // the game's (--language); empty: as it is
 +    std::string ui;                          // the menu's: en, pt; empty: the system's
 +};
 +extern Settings g_settings;
 +void settings_load(const std::string& path);
 +void settings_save();
+diff --git a/runtime/update.cpp b/runtime/update.cpp
+new file mode 100644
+index 0000000..743d8aa
+--- /dev/null
++++ b/runtime/update.cpp
+@@ -0,0 +1,321 @@
++// wiikit runtime — newer versions of the port (update.h). WinHTTP and bcrypt
++// are loaded when first needed: the port's link has no need of them.
++#include "update.h"
++#include <mutex>
++
++namespace {
++std::mutex mx;
++UpdateInfo info;
++}  // namespace
++UpdateInfo update_info() { std::lock_guard<std::mutex> lk(mx); return info; }
++
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#define NOMINMAX
++#include <windows.h>
++#include <winhttp.h>
++#include <bcrypt.h>
++#include "rt.h"
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <functional>
++#include <thread>
++
++namespace {
++std::wstring repo, folder;
++std::string package_url, package_hash;               // the newest's
++
++std::wstring wide(const std::string& s) {
++    std::wstring w((size_t)MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0), 0);
++    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), (int)w.size());
++    return w;
++}
++std::string narrow(const std::wstring& w) {
++    std::string s((size_t)WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr), 0);
++    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), s.data(), (int)s.size(), nullptr, nullptr);
++    return s;
++}
++
++// ---- JSON, as much of it as a release list needs ------------------------------------------------
++struct Json {
++    std::string text;                                // a string, or a number, true, false, null as written
++    std::vector<std::pair<std::string, Json>> in;    // an object's members, an array's (without names)
++    const Json& operator[](const char* k) const {
++        static const Json none;
++        for (auto& m : in) if (m.first == k) return m.second;
++        return none;
++    }
++};
++struct Reader {
++    const std::string& s;
++    size_t p = 0;
++    bool bad = false;
++    void space() { while (p < s.size() && (s[p] == ' ' || s[p] == '\n' || s[p] == '\r' || s[p] == '\t')) ++p; }
++    bool take(char c) { space(); if (p < s.size() && s[p] == c) { ++p; return true; } return false; }
++    unsigned hex() {
++        if (p + 4 > s.size()) { bad = true; return 0; }
++        unsigned v = (unsigned)std::strtoul(s.substr(p, 4).c_str(), nullptr, 16);
++        p += 4;
++        return v;
++    }
++    std::string str() {
++        std::string o;
++        while (p < s.size() && s[p] != '"') {
++            char c = s[p++];
++            if (c != '\\') { o += c; continue; }
++            if (p >= s.size()) break;
++            c = s[p++];
++            if (c == 'n') o += '\n';
++            else if (c == 't') o += '\t';
++            else if (c == 'r' || c == 'b' || c == 'f') {}
++            else if (c == 'u') {
++                unsigned v = hex();
++                if (v >= 0xD800 && v < 0xDC00 && p + 1 < s.size() && s[p] == '\\' && s[p + 1] == 'u') { p += 2; v = 0x10000 + ((v - 0xD800) << 10) + (hex() - 0xDC00); }
++                if (v < 0x80) o += (char)v;
++                else if (v < 0x800) { o += (char)(0xC0 | v >> 6); o += (char)(0x80 | (v & 63)); }
++                else if (v < 0x10000) { o += (char)(0xE0 | v >> 12); o += (char)(0x80 | (v >> 6 & 63)); o += (char)(0x80 | (v & 63)); }
++                else { o += (char)(0xF0 | (v >> 18 & 7)); o += (char)(0x80 | (v >> 12 & 63)); o += (char)(0x80 | (v >> 6 & 63)); o += (char)(0x80 | (v & 63)); }
++            } else o += c;
++        }
++        if (p >= s.size()) bad = true; else ++p;
++        return o;
++    }
++    Json value(int depth = 0) {
++        Json j;
++        if (depth > 32) { bad = true; return j; }
++        space();
++        if (take('"')) j.text = str();
++        else if (p < s.size() && (s[p] == '{' || s[p] == '[')) {
++            bool object = s[p] == '{';
++            char end = object ? '}' : ']';
++            ++p;
++            while (!bad && !take(end)) {
++                std::string name;
++                if (object) {
++                    if (!take('"')) { bad = true; break; }
++                    name = str();
++                    if (!take(':')) { bad = true; break; }
++                }
++                j.in.push_back({name, value(depth + 1)});
++                if (!take(',')) { if (!take(end)) bad = true; break; }
++            }
++        } else {
++            while (p < s.size() && !std::strchr(",]} \r\n\t", s[p])) j.text += s[p++];
++            if (j.text.empty()) bad = true;
++        }
++        return j;
++    }
++};
++
++// "v1.2.3" in an order: a candidate (1.2.3rc) comes before its release
++long long order(const std::string& v) {
++    long long r = 0;
++    size_t i = std::min(v.find_first_of("0123456789"), v.size());
++    for (int part = 0; part < 3; ++part) {
++        long long n = 0;
++        while (i < v.size() && v[i] >= '0' && v[i] <= '9' && n < 100000) n = n * 10 + (v[i++] - '0');
++        r = r * 100000 + n;
++        if (i < v.size() && v[i] == '.') ++i;
++    }
++    return r * 2 + (i < v.size() ? 0 : 1);
++}
++
++// ---- the network --------------------------------------------------------------------------------
++template <class F> void get(HMODULE m, F& f, const char* n) { f = reinterpret_cast<F>((void*)(m ? GetProcAddress(m, n) : nullptr)); }
++// An https address, following its redirections (never to http); `each` takes the bytes and how many there will be.
++bool fetch(const std::wstring& url, const std::function<bool(const char*, DWORD, uint64_t)>& each) {
++    static const HMODULE m = LoadLibraryExW(L"winhttp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++#define CALL(n) static const auto n##_ = [] { decltype(&::n) f; get(m, f, #n); return f; }()
++    CALL(WinHttpOpen); CALL(WinHttpSetTimeouts); CALL(WinHttpConnect); CALL(WinHttpOpenRequest); CALL(WinHttpSendRequest);
++    CALL(WinHttpReceiveResponse); CALL(WinHttpQueryHeaders); CALL(WinHttpReadData); CALL(WinHttpCloseHandle);
++#undef CALL
++    if (!WinHttpOpen_ || !WinHttpSetTimeouts_ || !WinHttpConnect_ || !WinHttpOpenRequest_ || !WinHttpSendRequest_ ||
++        !WinHttpReceiveResponse_ || !WinHttpQueryHeaders_ || !WinHttpReadData_ || !WinHttpCloseHandle_) return false;
++    if (url.compare(0, 8, L"https://") != 0) return false;
++    size_t slash = url.find(L'/', 8);
++    if (slash == std::wstring::npos) return false;
++    const std::wstring host = url.substr(8, slash - 8), path = url.substr(slash);
++    HINTERNET s = WinHttpOpen_(L"wiikit-updater", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
++    if (s) WinHttpSetTimeouts_(s, 10000, 10000, 15000, 30000);
++    HINTERNET c = s ? WinHttpConnect_(s, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0) : nullptr;
++    HINTERNET r = c ? WinHttpOpenRequest_(c, L"GET", path.c_str(), nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE) : nullptr;
++    bool ok = r && WinHttpSendRequest_(r, nullptr, 0, nullptr, 0, 0, 0) && WinHttpReceiveResponse_(r, nullptr);
++    if (ok) {
++        DWORD status = 0, z = sizeof status;
++        WinHttpQueryHeaders_(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &z, nullptr);
++        ok = status == 200;
++        if (!ok) rt_log("update: HTTP %lu", status);
++        DWORD total = 0;
++        z = sizeof total;
++        if (!WinHttpQueryHeaders_(r, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &total, &z, nullptr)) total = 0;
++        std::vector<char> b(1 << 16);
++        uint64_t had = 0;
++        for (DWORD n = 0; ok;) {
++            ok = WinHttpReadData_(r, b.data(), (DWORD)b.size(), &n);
++            if (!ok || !n) break;
++            had += n;
++            ok = each(b.data(), n, total);
++        }
++        if (ok && total && had != total) ok = false;
++    } else rt_log("update: no connection (%lu)", GetLastError());
++    if (r) WinHttpCloseHandle_(r);
++    if (c) WinHttpCloseHandle_(c);
++    if (s) WinHttpCloseHandle_(s);
++    return ok;
++}
++
++struct Sha256 {
++    BCRYPT_ALG_HANDLE a = nullptr;
++    BCRYPT_HASH_HANDLE h = nullptr;
++    decltype(&BCryptHashData) add_ = nullptr;
++    decltype(&BCryptFinishHash) end_ = nullptr;
++    Sha256() {
++        HMODULE m = LoadLibraryExW(L"bcrypt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++        decltype(&BCryptOpenAlgorithmProvider) open;
++        decltype(&BCryptCreateHash) create;
++        get(m, open, "BCryptOpenAlgorithmProvider"); get(m, create, "BCryptCreateHash");
++        get(m, add_, "BCryptHashData"); get(m, end_, "BCryptFinishHash");
++        if (open && create && !open(&a, L"SHA256", nullptr, 0)) create(a, &h, nullptr, 0, nullptr, 0, 0);
++    }
++    void add(const char* p, DWORD n) { if (h && add_) add_(h, (PUCHAR)p, n, 0); }
++    std::string end() {                              // empty, which no release has, when it cannot be told
++        unsigned char d[32];
++        if (!h || !end_ || end_(h, d, sizeof d, 0)) return "";
++        std::string s;
++        for (unsigned char c : d) { char t[3]; std::snprintf(t, sizeof t, "%02x", c); s += t; }
++        return s;
++    }
++};
++
++// ---- the work, on threads of its own ------------------------------------------------------------
++void finish(UpdateState s, UpdateError e) {
++    std::lock_guard<std::mutex> lk(mx);
++    info.state = s;
++    info.error = e;
++}
++
++void look() {
++    std::string body;
++    bool ok = fetch(L"https://api.github.com/repos/" + repo + L"/releases?per_page=20",
++                    [&](const char* p, DWORD n, uint64_t) { body.append(p, n); return body.size() < (8u << 20); });
++    Reader r{body};
++    Json list = ok ? r.value() : Json{};
++    if (!ok || r.bad) return finish(UpdateState::Idle, UpdateError::Offline);
++    struct Found { UpdateRelease r; std::string url, hash; };
++    std::vector<Found> found;
++    const std::string from = "https://github.com/" + narrow(repo) + "/releases/download/", tail = "-Windows-x64.zip";
++    std::string mine;
++    { std::lock_guard<std::mutex> lk(mx); mine = info.version; }
++    for (auto& m : list.in) {
++        const Json& j = m.second;
++        if (j["draft"].text == "true" || order(j["tag_name"].text) <= order(mine)) continue;
++        Found f{{j["tag_name"].text, j["body"].text}, "", ""};
++        for (auto& a : j["assets"].in) {
++            const std::string &u = a.second["browser_download_url"].text, &d = a.second["digest"].text;
++            if (u.compare(0, from.size(), from) == 0 && u.size() > tail.size() && u.compare(u.size() - tail.size(), tail.size(), tail) == 0 &&
++                d.size() == 71 && d.compare(0, 7, "sha256:") == 0) { f.url = u; f.hash = d.substr(7); }
++        }
++        if (!f.url.empty()) found.push_back(f);              // else: still being uploaded, or not for this system
++    }
++    std::stable_sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return order(a.r.tag) > order(b.r.tag); });
++    std::lock_guard<std::mutex> lk(mx);
++    info.newer.clear();
++    for (auto& f : found) info.newer.push_back(f.r);
++    if (!found.empty()) { package_url = found[0].url; package_hash = found[0].hash; }
++    info.checked = true;
++    info.state = UpdateState::Idle;
++    info.error = UpdateError::None;
++    rt_log("update: installed %s, newest %s", mine.c_str(), found.empty() ? "the same" : found[0].r.tag.c_str());
++}
++
++bool run(std::wstring cmd, const std::wstring& dir) {
++    STARTUPINFOW si = {};
++    si.cb = sizeof si;
++    PROCESS_INFORMATION pi = {};
++    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi)) return false;
++    WaitForSingleObject(pi.hProcess, INFINITE);
++    DWORD code = 1;
++    GetExitCodeProcess(pi.hProcess, &code);
++    CloseHandle(pi.hThread);
++    CloseHandle(pi.hProcess);
++    return code == 0;
++}
++
++void bring() {
++    std::string url, hash, tag;
++    { std::lock_guard<std::mutex> lk(mx); url = package_url; hash = package_hash; tag = info.newer[0].tag; }
++    const std::wstring dir = folder + L"\\update", zip = dir + L"\\update.zip", fresh = dir + L"\\new";
++    ULARGE_INTEGER room{};
++    if (GetDiskFreeSpaceExW(folder.c_str(), &room, nullptr, nullptr) && room.QuadPart < (3ull << 30)) return finish(UpdateState::Idle, UpdateError::Disk);
++    CreateDirectoryW(dir.c_str(), nullptr);
++    if (GetFileAttributesW(fresh.c_str()) != INVALID_FILE_ATTRIBUTES) run(L"cmd.exe /d /c rmdir /s /q new", dir);   // an earlier try's
++    FILE* f = _wfopen(zip.c_str(), L"wb");
++    if (!f) return finish(UpdateState::Idle, UpdateError::Disk);
++    Sha256 sha;
++    uint64_t had = 0;
++    bool disk = true;
++    bool ok = fetch(wide(url), [&](const char* p, DWORD n, uint64_t total) {
++        disk = std::fwrite(p, 1, n, f) == n;
++        sha.add(p, n);
++        had += n;
++        std::lock_guard<std::mutex> lk(mx);
++        info.part = total ? (float)((double)had / (double)total) : 0;
++        return disk;
++    });
++    if (std::fclose(f)) disk = false;
++    auto fail = [&](UpdateError e) { DeleteFileW(zip.c_str()); finish(UpdateState::Idle, e); };
++    if (!disk) return fail(UpdateError::Disk);
++    if (!ok) return fail(UpdateError::Download);
++    if (sha.end() != hash) { rt_log("update: the download is not what the release says"); return fail(UpdateError::Damaged); }
++    { std::lock_guard<std::mutex> lk(mx); info.state = UpdateState::Unpacking; }
++    wchar_t sys[MAX_PATH];
++    GetSystemDirectoryW(sys, MAX_PATH);
++    // from inside the folder: tar does not take every letter in a path
++    if (!CreateDirectoryW(fresh.c_str(), nullptr) ||
++        !run(L"\"" + std::wstring(sys) + L"\\tar.exe\" -xf update.zip -C new", dir)) return fail(UpdateError::Disk);
++    DeleteFileW(zip.c_str());
++    rt_log("update: %s is ready to install", tag.c_str());
++    finish(UpdateState::Ready, UpdateError::None);
++}
++}  // namespace
++
++void update_check() {
++    {
++        std::lock_guard<std::mutex> lk(mx);
++        if (info.state != UpdateState::Idle) return;
++        info.state = UpdateState::Checking;
++        info.error = UpdateError::None;
++    }
++    std::thread(look).detach();
++}
++void update_download() {
++    {
++        std::lock_guard<std::mutex> lk(mx);
++        if (info.state != UpdateState::Idle || info.newer.empty()) return;
++        info.state = UpdateState::Downloading;
++        info.error = UpdateError::None;
++        info.part = 0;
++    }
++    std::thread(bring).detach();
++}
++void update_start(bool check) {
++    std::wstring v(4096, 0);
++    v.resize(GetEnvironmentVariableW(L"WIIKIT_UPDATE", v.data(), (DWORD)v.size()));
++    size_t a = v.find(L'|'), b = a == std::wstring::npos ? a : v.find(L'|', a + 1);
++    if (b == std::wstring::npos) return;
++    repo = v.substr(0, a);
++    folder = v.substr(b + 1);
++    {
++        std::lock_guard<std::mutex> lk(mx);
++        info.version = narrow(v.substr(a + 1, b - a - 1));
++        info.state = UpdateState::Idle;
++    }
++    if (check) update_check();
++}
++#else
++void update_check() {}
++void update_download() {}
++void update_start(bool) {}
++#endif
+diff --git a/runtime/update.h b/runtime/update.h
+new file mode 100644
+index 0000000..7663bb5
+--- /dev/null
++++ b/runtime/update.h
+@@ -0,0 +1,30 @@
++// wiikit runtime — newer versions of the port: GitHub releases, looked for at
++// the start, downloaded and unpacked when the player asks. Putting them in
++// place is the port's launcher's work, after the game has ended with exit
++// code UPDATE_EXIT.
++//
++// The launcher turns it on with the environment variable WIIKIT_UPDATE =
++// "owner/name|version|folder": the repository, the version installed and the
++// package's folder. Without it (a build from source, or a start by another
++// launcher that keeps the port up to date) nothing is looked for. The new
++// package is unpacked to folder\update\new, the one folder written to.
++#pragma once
++#include <string>
++#include <vector>
++
++constexpr int UPDATE_EXIT = 76;
++enum class UpdateState { Off, Idle, Checking, Downloading, Unpacking, Ready };
++enum class UpdateError { None, Offline, Download, Damaged, Disk };
++struct UpdateRelease { std::string tag, notes; };   // notes: Markdown
++struct UpdateInfo {
++    UpdateState state = UpdateState::Off;
++    UpdateError error = UpdateError::None;
++    bool checked = false;                    // the list has been read
++    std::string version;                     // installed
++    std::vector<UpdateRelease> newer;        // the newest first
++    float part = 0;                          // of the download, 0 to 1
++};
++void update_start(bool check);               // once, at the start
++void update_check();
++void update_download();                      // the newest
++UpdateInfo update_info();
 diff --git a/runtime/video.cpp b/runtime/video.cpp
-index 8fa3ddb..8337ac6 100644
+index 8fa3ddb..bd5a61c 100644
 --- a/runtime/video.cpp
 +++ b/runtime/video.cpp
-@@ -14,14 +14,19 @@
+@@ -14,14 +14,20 @@
  // register names is presented on a 4:3 or 16:9 screen (SYSCONF), as large as
  // the window allows.
  #include "video.h"
@@ -1905,6 +2444,7 @@ index 8fa3ddb..8337ac6 100644
 +#include "menu.h"
  #include "rt.h"
 +#include "settings.h"
++#include "update.h"
  #include <SDL3/SDL.h>
  #include <algorithm>
  #include <atomic>
@@ -1915,7 +2455,7 @@ index 8fa3ddb..8337ac6 100644
  #include <cmath>
  #include <condition_variable>
  #include <cstring>
-@@ -31,6 +36,7 @@
+@@ -31,6 +37,7 @@
  #include <string>
  #include <unordered_map>
  #include <unordered_set>
@@ -1923,7 +2463,7 @@ index 8fa3ddb..8337ac6 100644
  #include <vector>
  
  #define WIIKIT_GL_DEFINE(T, n) T n = nullptr;
-@@ -40,6 +46,8 @@ WIIKIT_GL_FUNCS(WIIKIT_GL_DEFINE)
+@@ -40,6 +47,8 @@ WIIKIT_GL_FUNCS(WIIKIT_GL_DEFINE)
  std::string gx_shader_key(const uint32_t* bp, const uint32_t* xf, uint8_t vflags);
  void gx_shader_gen(const uint32_t* bp, const uint32_t* xf, uint8_t vflags, std::string& vs, std::string& fs);
  
@@ -1932,7 +2472,7 @@ index 8fa3ddb..8337ac6 100644
  namespace {
  
  VideoOptions opt;
-@@ -81,6 +89,7 @@ struct PSUniforms {                                // gxshader.cpp's uniform blo
+@@ -81,6 +90,7 @@ struct PSUniforms {                                // gxshader.cpp's uniform blo
  
  // ---- GL objects -------------------------------------------------------------------------------
  SDL_Window* win = nullptr;
@@ -1940,7 +2480,7 @@ index 8fa3ddb..8337ac6 100644
  int S = 1;                                         // EFB scale
  GLuint efb_fbo, efb_col, efb_dep, copy_fbo, vao, empty_vao, vbo, quad_ibo, xf_ubo, ps_ubo, samplers[8];
  GLuint copy_prog;
-@@ -625,6 +634,7 @@ void set_ps_uniforms() {
+@@ -625,6 +635,7 @@ void set_ps_uniforms() {
      u.alpha[0] = (int32_t)(bp[0xF3] & 255);
      u.alpha[1] = (int32_t)(bp[0xF3] >> 8 & 255);
      u.alpha[2] = (int32_t)(bp[0x42] & 255);
@@ -1948,7 +2488,7 @@ index 8fa3ddb..8337ac6 100644
      for (int m = 0; m < 8; ++m) {
          uint32_t img0 = bp[0x88 + (m & 3) + (m >= 4 ? 0x20 : 0)];
          u.texdim[m][0] = 1.0f / (float)(((img0 & 0x3FF) + 1) * 128);
-@@ -703,6 +713,8 @@ void bind_textures() {
+@@ -703,6 +714,8 @@ void bind_textures() {
              glSamplerParameteri(s, GL_TEXTURE_WRAP_T, wrap[m0 >> 2 & 3]);
              glSamplerParameteri(s, GL_TEXTURE_MAG_FILTER, (m0 >> 4 & 1) ? GL_LINEAR : GL_NEAREST);
              glSamplerParameteri(s, GL_TEXTURE_MIN_FILTER, minf[m0 >> 5 & 7]);
@@ -1957,7 +2497,7 @@ index 8fa3ddb..8337ac6 100644
              glSamplerParameterf(s, GL_TEXTURE_LOD_BIAS, (float)(int8_t)(m0 >> 9 & 0xFF) / 32.0f);
              glSamplerParameterf(s, GL_TEXTURE_MIN_LOD, (float)(m1 & 0xFF) / 16.0f);
              glSamplerParameterf(s, GL_TEXTURE_MAX_LOD, (float)(m1 >> 8 & 0xFF) / 16.0f);
-@@ -871,44 +883,65 @@ void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces)
+@@ -871,44 +884,65 @@ void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces)
  // ---- the record -----------------------------------------------------------------------------------
  template <class T> T rd(const uint8_t*& p) { T v; std::memcpy(&v, p, sizeof v); p += sizeof v; return v; }
  
@@ -2048,7 +2588,7 @@ index 8fa3ddb..8337ac6 100644
      }
      rb_ready = true;
      rb_cv.notify_all();
-@@ -1026,7 +1059,7 @@ namespace {
+@@ -1026,7 +1060,7 @@ namespace {
  // centred too (360 for a game letterboxing 16:9 on a 4:3 screen).
  struct Rect { float x, y, w, h; };
  Rect picture_rect(float w, float h) {
@@ -2057,7 +2597,7 @@ index 8fa3ddb..8337ac6 100644
      float sw = w, sh = w / aspect;
      if (sh > h) { sh = h; sw = h * aspect; }
      float ph = sh * (float)std::min<uint32_t>(vi_lines.load(), 480) / 480;
-@@ -1042,7 +1075,9 @@ Rect picture_rect(float w, float h) {
+@@ -1042,7 +1076,9 @@ Rect picture_rect(float w, float h) {
  // (video_classic); a file without one takes the defaults' for it.
  // a key or a mouse button (mask); drag: only while the mouse moves fast with the button held;
  // classic: bits are the Classic's (KPAD's bits, and the sticks' directions from kStick)
@@ -2068,7 +2608,7 @@ index 8fa3ddb..8337ac6 100644
  // not Remote buttons: the Remote raised, pointing up (PadState::tilt)
  constexpr uint32_t kRaisePlus = 1u << 24, kRaiseMinus = 1u << 25;
  constexpr uint32_t kWalk = 1u << 26;                // the Nunchuk's stick at half its travel
-@@ -1055,6 +1090,9 @@ std::vector<Binding> bindings;
+@@ -1055,6 +1091,9 @@ std::vector<Binding> bindings;
  int keys_input = INPUT_MODE_AUTO;                        // the key file's Input
  bool face_by_label = false;                         // the key file's Face Buttons = Label
  float dead_zone = 0.15f;                            // the key file's Dead Zone: of the sticks' travel, radial
@@ -2078,7 +2618,7 @@ index 8fa3ddb..8337ac6 100644
  
  const char* DEFAULT_KEYS =
      "# wiiboot's keys: each Wii Remote button, then the keys and mouse buttons that press it.\n"
-@@ -1111,15 +1149,92 @@ const char* DEFAULT_KEYS =
+@@ -1111,15 +1150,92 @@ const char* DEFAULT_KEYS =
      "Right Stick Left  =\n"
      "Right Stick Right =\n";
  
@@ -2174,7 +2714,7 @@ index 8fa3ddb..8337ac6 100644
      struct Btn { const char* name; uint32_t bits; };
      static const Btn buttons[] = {{"A", 0x0800}, {"B", 0x0400}, {"Up", 0x0008}, {"Down", 0x0004},
                                    {"Left", 0x0001}, {"Right", 0x0002}, {"Plus", 0x0010}, {"Minus", 0x1000},
-@@ -1139,7 +1254,7 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
+@@ -1139,7 +1255,7 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
      static const Btn mice[] = {{"Mouse Left", SDL_BUTTON_LMASK}, {"Mouse Right", SDL_BUTTON_RMASK},
                                 {"Mouse Middle", SDL_BUTTON_MMASK}, {"Mouse X1", SDL_BUTTON_X1MASK},
                                 {"Mouse X2", SDL_BUTTON_X2MASK}};
@@ -2183,7 +2723,7 @@ index 8fa3ddb..8337ac6 100644
      size_t start = 0;
      for (int line = 1; start < text.size(); ++line) {
          size_t end = text.find('\n', start);
-@@ -1149,13 +1264,15 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
+@@ -1149,13 +1265,15 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
          if (l.empty() || l[0] == '#') continue;
          if (l[0] == '[') {
              std::string sec = trim(l.substr(1, l.find(']') - 1));
@@ -2204,7 +2744,7 @@ index 8fa3ddb..8337ac6 100644
          size_t eq = l.find('=');
          std::string lhs = eq == std::string::npos ? l : trim(l.substr(0, eq));
          std::string rest = eq == std::string::npos ? std::string() : trim(l.substr(eq + 1));
-@@ -1180,6 +1297,28 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
+@@ -1180,6 +1298,28 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
                  continue;
              }
          }
@@ -2233,7 +2773,7 @@ index 8fa3ddb..8337ac6 100644
          const Btn* b = nullptr;
          if (eq != std::string::npos) {
              if (in_classic) {
-@@ -1203,7 +1342,14 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
+@@ -1203,7 +1343,14 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
              std::string name = trim(rest.substr(p, q - p));
              p = q + 1;
              if (name.empty()) continue;
@@ -2249,7 +2789,7 @@ index 8fa3ddb..8337ac6 100644
              for (const Btn& m : mice)
                  if (SDL_strcasecmp(name.c_str(), m.name) == 0) k.mouse = m.bits;
              static const Btn drags[] = {{"Drag Left", SDL_BUTTON_LMASK}, {"Drag Right", SDL_BUTTON_RMASK},
-@@ -1215,25 +1361,31 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
+@@ -1215,25 +1362,31 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
              bindings.push_back(k);
          }
      }
@@ -2285,7 +2825,7 @@ index 8fa3ddb..8337ac6 100644
  }
  
  // ---- gamepads, as Classic Controllers ----------------------------------------------------------
-@@ -1242,9 +1394,49 @@ void load_keys(const std::string& path) {
+@@ -1242,9 +1395,49 @@ void load_keys(const std::string& path) {
  // the keyboard's alone).
  SDL_Gamepad* chan_pad[4] = {};
  std::atomic<bool> rumble_want[4];
@@ -2335,7 +2875,7 @@ index 8fa3ddb..8337ac6 100644
      for (SDL_Gamepad* g : chan_pad)
          if (g && SDL_GetGamepadID(g) == id) return;
      int first = input_mode() == INPUT_MODE_KEYBOARD ? 1 : 0, chan = -1;
-@@ -1254,6 +1446,11 @@ void pad_added(SDL_JoystickID id) {
+@@ -1254,6 +1447,11 @@ void pad_added(SDL_JoystickID id) {
      SDL_Gamepad* g = SDL_OpenGamepad(id);
      if (!g) { rt_log("video: pad %s: %s", SDL_GetGamepadNameForID(id), SDL_GetError()); return; }
      chan_pad[chan] = g;
@@ -2347,7 +2887,7 @@ index 8fa3ddb..8337ac6 100644
      rt_log("video: pad \"%s\" (%s) on channel %d%s", SDL_GetGamepadName(g),
             SDL_GetGamepadStringForType(SDL_GetGamepadType(g)), chan + 1,
             chan == 0 && input_mode() == INPUT_MODE_AUTO ? ", with the keyboard and the mouse" : "");
-@@ -1272,7 +1469,7 @@ float axis(SDL_Gamepad* g, SDL_GamepadAxis a) { return std::clamp(SDL_GetGamepad
+@@ -1272,7 +1470,7 @@ float axis(SDL_Gamepad* g, SDL_GamepadAxis a) { return std::clamp(SDL_GetGamepad
  
  // a stick through the dead zone (radial, the rest of the travel rescaled to
  // 0..1), y up
@@ -2356,7 +2896,7 @@ index 8fa3ddb..8337ac6 100644
      x = axis(g, ax);
      y = -axis(g, ay);
      float m = std::hypot(x, y);
-@@ -1314,8 +1511,8 @@ ClassicState classic_from_pad(SDL_Gamepad* g) {
+@@ -1314,8 +1512,8 @@ ClassicState classic_from_pad(SDL_Gamepad* g) {
      if (axis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.5f) s.buttons |= CL_ZR;
      s.lt = s.buttons & CL_L ? 1.0f : 0.0f;
      s.rt = s.buttons & CL_R ? 1.0f : 0.0f;
@@ -2367,7 +2907,7 @@ index 8fa3ddb..8337ac6 100644
      return s;
  }
  
-@@ -1337,6 +1534,7 @@ void update_rumble() {
+@@ -1337,6 +1535,7 @@ void update_rumble() {
      static Clock::time_point renewed[4];
      auto now = Clock::now();
      for (int i = 0; i < 4; ++i) {
@@ -2375,7 +2915,7 @@ index 8fa3ddb..8337ac6 100644
          bool want = rumble_want[i].load() && chan_pad[i];
          if (want && (!on[i] || now - renewed[i] > std::chrono::milliseconds(500))) {
              SDL_RumbleGamepad(chan_pad[i], 0x6000, 0xA000, 1000);
-@@ -1348,12 +1546,97 @@ void update_rumble() {
+@@ -1348,12 +1547,97 @@ void update_rumble() {
      }
  }
  
@@ -2473,7 +3013,7 @@ index 8fa3ddb..8337ac6 100644
      // the mouse's speed, in window heights a second over the last 40 ms or so;
      // a drag counts from kDragSpeed, and lasts kDragHold after it slows
      // down, so that a quick flick still gives the game a few samples
-@@ -1377,11 +1660,18 @@ void update_pad() {
+@@ -1377,11 +1661,18 @@ void update_pad() {
      }
      bool dragging = Clock::now() < drag_until;
      uint32_t cl = 0;                                          // the Classic's buttons and stick directions from keys
@@ -2493,7 +3033,7 @@ index 8fa3ddb..8337ac6 100644
          p.buttons |= k.bits;
          if (k.shake) p.shake = true;
          if (k.bits & kRaisePlus) p.tilt = 1;
-@@ -1396,9 +1686,21 @@ void update_pad() {
+@@ -1396,9 +1687,21 @@ void update_pad() {
          if (p.buttons & kWalk) { p.sx *= 0.5f; p.sy *= 0.5f; }
      }
      p.buttons &= ~(kRaisePlus | kRaiseMinus | kWalk | (kStick * 0xF));
@@ -2516,7 +3056,7 @@ index 8fa3ddb..8337ac6 100644
          // -1..1 spans the picture as present() shows it, so that the game's
          // cursor lands under the mouse
          Rect r = picture_rect((float)ww, (float)wh);
-@@ -1406,6 +1708,71 @@ void update_pad() {
+@@ -1406,6 +1709,71 @@ void update_pad() {
          p.y = (my - r.y) / r.h * 2 - 1;
          p.pointer = p.x >= -1 && p.x <= 1 && p.y >= -1 && p.y <= 1;
      }
@@ -2588,7 +3128,7 @@ index 8fa3ddb..8337ac6 100644
      // over the picture the game draws its own cursor, as on the Wii
      static bool hidden = false;
      if (p.pointer != hidden) {
-@@ -1413,8 +1780,9 @@ void update_pad() {
+@@ -1413,8 +1781,9 @@ void update_pad() {
          if (hidden) SDL_HideCursor(); else SDL_ShowCursor();
      }
      // WIIKIT_PAD="45:A 50.5:@0.2,-0.1 51:A": at each time (seconds from
@@ -2600,7 +3140,7 @@ index 8fa3ddb..8337ac6 100644
      static const char* script = std::getenv("WIIKIT_PAD");
      uint32_t scripted = 0;
      static const Clock::time_point t0 = Clock::now();
-@@ -1431,11 +1799,15 @@ void update_pad() {
+@@ -1431,11 +1800,15 @@ void update_pad() {
                  float x = std::strtof(q + 1, &e), y = std::strtof(e + 1, &e);
                  if (t >= at) { sx = x; sy = y; spointer = true; }
                  q = e;
@@ -2618,7 +3158,7 @@ index 8fa3ddb..8337ac6 100644
                      const char* n = std::strchr(names, *q);
                      if (n && t >= at && t < at + 0.15) scripted |= bits[n - names];
                      if (*q == 'X' && t >= at && t < at + 0.15) p.shake = true;
-@@ -1443,7 +1815,7 @@ void update_pad() {
+@@ -1443,7 +1816,7 @@ void update_pad() {
              }
              while (*q == ' ') ++q;
          }
@@ -2627,7 +3167,7 @@ index 8fa3ddb..8337ac6 100644
      }
      p.buttons |= scripted;
      // the Classic Controllers: channel 1 the keys, the mouse's buttons and
-@@ -1473,16 +1845,393 @@ void update_pad() {
+@@ -1473,16 +1846,393 @@ void update_pad() {
      for (int i = 0; i < 4; ++i)
          if (chan_pad[i] && !(i == 0 && mode == INPUT_MODE_KEYBOARD)) merge(c[i], classic_from_pad(chan_pad[i]));
      update_rumble();
@@ -2664,7 +3204,7 @@ index 8fa3ddb..8337ac6 100644
  
 +// ---- the menu (menu.h) -----------------------------------------------------------------------
 +// The key file's lines, read and changed in place: the comments stay.
-+int menu_choice = 0;                                 // 1: quit, 2: restart
++int menu_choice = 0;                                 // 1: quit, 2: restart, 3: install the update
 +// the line "name = ..." of a section: where its value starts and ends; npos: none
 +std::pair<size_t, size_t> key_line(const std::string& text, int section, const std::string& name, size_t* section_end = nullptr) {
 +    int now = MENU_KEYS;
@@ -3022,7 +3562,7 @@ index 8fa3ddb..8337ac6 100644
      glDisable(GL_SCISSOR_TEST);
      glColorMask(1, 1, 1, 1);
      glClearColor(0, 0, 0, 1);
-@@ -1495,9 +2244,17 @@ void present() {
+@@ -1495,9 +2245,19 @@ void present() {
          int dx = (int)std::lround(r.x), dy = (int)std::lround(r.y);
          int dw = (int)std::lround(r.w), dh = (int)std::lround(r.h);
          glNamedFramebufferTexture(copy_fbo, GL_COLOR_ATTACHMENT0, t.name, 0);
@@ -3036,12 +3576,14 @@ index 8fa3ddb..8337ac6 100644
 +        if (r != MenuResult::Stay) { menu_on = false; menu_hush = true; audio_hold(false); }
 +        if (r == MenuResult::Quit) menu_choice = 1;
 +        if (r == MenuResult::Restart) menu_choice = 2;
-+    } else if (g_settings.fps && !fps_text.empty() && ww > 0 && wh > 0) menu_text(fps_text, 16, 22, 20, ww, wh);
++        if (r == MenuResult::Update) menu_choice = 3;
++    } else if (ww > 0 && wh > 0) menu_notice(ww, wh);
++    if (!menu_on && g_settings.fps && !fps_text.empty() && ww > 0 && wh > 0) menu_text(fps_text, 16, 22, 20, ww, wh);
 +    glBindFramebuffer(GL_FRAMEBUFFER, out_fbo);
      if (opt.dump_dir && cnt.presents % (uint64_t)opt.dump_every == 0 && ww > 0 && wh > 0) {
          std::vector<uint8_t> px((size_t)ww * wh * 4), flip(px.size());   // the window, as shown
          glReadPixels(0, 0, ww, wh, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-@@ -1507,7 +2264,9 @@ void present() {
+@@ -1507,7 +2267,9 @@ void present() {
          std::snprintf(name, sizeof name, "/frame_%06llu.png", (unsigned long long)cnt.presents);
          write_png(std::string(opt.dump_dir) + name, ww, wh, flip.data());
      }
@@ -3052,7 +3594,7 @@ index 8fa3ddb..8337ac6 100644
  }
  
  void setup() {
-@@ -1589,7 +2348,20 @@ void setup() {
+@@ -1589,7 +2351,20 @@ void setup() {
  
  // ---- the game's side ------------------------------------------------------------------------------
  bool video_enabled() { return opt.enabled; }
@@ -3074,7 +3616,7 @@ index 8fa3ddb..8337ac6 100644
  
  VideoPerf g_vperf;
  bool g_vperf_on = std::getenv("WIIKIT_PERF") != nullptr;
-@@ -1691,14 +2463,71 @@ ClassicState video_classic(int chan) {
+@@ -1691,14 +2466,72 @@ ClassicState video_classic(int chan) {
  void video_set_rumble(int chan, bool on) {
      if (chan >= 0 && chan < 4) rumble_want[chan] = on;
  }
@@ -3143,10 +3685,11 @@ index 8fa3ddb..8337ac6 100644
 +    const char* wm = std::getenv("WIIKIT_WIIMOTE");
 +    real_remote = wpad_nunchuk() && (wm ? std::atoi(wm) != 0 : !std::getenv("WIIKIT_VPAD"));
 +    if (real_remote) wiimote_start();
++    update_start(g_settings.updates);
      SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
      SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 5);
      SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-@@ -1708,9 +2537,8 @@ void video_run(const char* title) {
+@@ -1708,9 +2541,8 @@ void video_run(const char* title) {
      // 720 lines at the screen's shape unless --window says otherwise;
      // fullscreen is SDL's borderless one at the desktop's mode: the other
      // windows stay, and the picture keeps its shape with bars at the sides
@@ -3157,7 +3700,7 @@ index 8fa3ddb..8337ac6 100644
      win = SDL_CreateWindow(title, w0, h0, wflags);
      if (!win) rt_die("video: SDL_CreateWindow: %s", SDL_GetError());
      SDL_GLContext ctx = SDL_GL_CreateContext(win);
-@@ -1719,6 +2547,13 @@ void video_run(const char* title) {
+@@ -1719,6 +2551,13 @@ void video_run(const char* title) {
      SDL_GL_SetSwapInterval(0);                   // VI paces the presents
      if (!gl_load()) rt_die("video: OpenGL functions missing");
      rt_log("video: %s, %s", (const char*)glGetString(GL_RENDERER), (const char*)glGetString(GL_VERSION));
@@ -3171,7 +3714,7 @@ index 8fa3ddb..8337ac6 100644
      if (debug) {
          glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
          glDebugMessageCallback(gl_debug, nullptr);
-@@ -1726,42 +2561,67 @@ void video_run(const char* title) {
+@@ -1726,42 +2565,67 @@ void video_run(const char* title) {
      wake = SDL_CreateSemaphore(0);
      load_keys(opt.keys.empty() ? std::string("keys.txt") : opt.keys);
      if (opt.scale <= 0) {
@@ -3245,7 +3788,7 @@ index 8fa3ddb..8337ac6 100644
                  const SDL_MessageBoxButtonData buttons[] = {
                      {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 0, "Resume"},
                      {0, 1, "Quit"}};
-@@ -1769,21 +2629,27 @@ void video_run(const char* title) {
+@@ -1769,21 +2633,27 @@ void video_run(const char* title) {
                                            2, buttons, nullptr};
                  int choice = 0;
                  SDL_SetWindowRelativeMouseMode(win, false);
@@ -3264,8 +3807,9 @@ index 8fa3ddb..8337ac6 100644
              gx_report();
 +            if (real_remote) wiimote_stop();
              std::fflush(stdout);
+-            std::_Exit(0);
 +            if (menu_choice == 2) { SDL_HideWindow(win); menu_restart(); }
-             std::_Exit(0);
++            std::_Exit(menu_choice == 3 ? UPDATE_EXIT : 0);
          }
 +        lap(0);
          update_pad();
@@ -3273,7 +3817,7 @@ index 8fa3ddb..8337ac6 100644
          {
              bool rel = want_relative && (SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS);
              if (rel != SDL_GetWindowRelativeMouseMode(win)) SDL_SetWindowRelativeMouseMode(win, rel);
-@@ -1798,21 +2664,29 @@ void video_run(const char* title) {
+@@ -1798,21 +2668,29 @@ void video_run(const char* title) {
              double s = std::chrono::duration<double>(now - t_title).count();
              char buf[256];
              std::snprintf(buf, sizeof buf, "%s  |  %.1f fps", base_title.c_str(), (double)(cnt.frames - frames_then) / s);
@@ -3306,7 +3850,7 @@ index 8fa3ddb..8337ac6 100644
              Chunk c;
              {
                  std::lock_guard<std::mutex> lk(qmx);
-@@ -1834,14 +2708,24 @@ void video_run(const char* title) {
+@@ -1834,14 +2712,24 @@ void video_run(const char* title) {
              busy = true;
              if (retraces.load() != seen) break;
          }

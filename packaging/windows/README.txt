@@ -43,7 +43,11 @@ Remote and a Switch Pro Controller were tried. Your saves are in game\nand.
 
 Please do not share the game folder: it contains the game.
 
-To update, extract the new version over this folder.
+To update: the game says at the start when there is a newer version. Open the
+menu (Esc), choose "New version!" at the bottom right, then Update now. Saves and
+settings stay, and a copy of them goes to save-backups. The same page turns the
+look at the start off; it only asks GitHub for the list of versions.
+
 Problems: https://github.com/mpolizel/SMG2WiiRecomp/issues
 (say what happened and attach game\game.log, or setup-error.txt)
 

@@ -1,6 +1,19 @@
 # Status
 
-## 0.0.3rc (2026-12-16)
+## 0.0.4rc (2026-12-16)
+
+Updates (`wiikit/runtime/update.cpp` finds, downloads and checks a release
+against GitHub's SHA-256; `packaging/windows/launcher.cpp` puts it in place).
+Checked from the packaged game, told it was 0.0.2rc: the notice, the page, the
+download of the published 0.0.3rc, the swap, the build without the disc and the
+start, with the save, the settings and the keys as they were. Checked too: a
+damaged download, a missing file, no connection, a folder that cannot be written,
+an incomplete package, a file held open (nothing is swapped), a version that
+cannot be built (back to the old one), a skipped version, and a start by
+RecompLauncher's variable (nothing is looked for). Not checked: a power cut in
+the middle of the swap; the old files are then in `update\old`.
+
+The rest is as in 0.0.3rc:
 
 Works: boot, strap and title screens, save file created, file select, the
 storybook prologue, the festival field, the Luma and the spin, Bowser's

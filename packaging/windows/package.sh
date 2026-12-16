@@ -18,7 +18,7 @@ cp wiikit/runtime/{ppc.h,mem.h,hooks.txt} "$d/wiikit/runtime/"
 cp build/names.tsv tools/smg2-hooks.txt "$here/setup.py" "$d/"
 
 # the runtime, built here: our code and wiikit's only
-src="core mem rso os hw gx ios sysconf disc boot wpad wiimote wiipair ax jaudio audio video hdr menu settings gxshader gxtex wiiboot"
+src="core mem rso os hw gx ios sysconf disc boot wpad wiimote wiipair ax jaudio audio video hdr menu settings update gxshader gxtex wiiboot"
 flags="-O1 -std=gnu++20 -w -ffile-prefix-map=$(cygpath -m "$root")=. -I$(cygpath -m "$root")/wiikit/runtime"
 pids=
 for s in $src; do clang++ $flags -c "wiikit/runtime/$s.cpp" -o "$d/runtime/rt_$s.o" & pids+=" $!"; done
