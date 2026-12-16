@@ -78,8 +78,14 @@ save is lost.
 
 ## Controls
 
-A real Wii Remote with its Nunchuk, an Xbox-style gamepad, or the keyboard and
-mouse.
+Play it any of these ways:
+
+- **A real Wii Remote and Nunchuk**, over Bluetooth, with no sensor bar (the
+  pointer needs a MotionPlus).
+- **A gamepad with motion sensors** (Switch Pro Controller, DualShock 4,
+  DualSense): turn it to point, shake it to spin.
+- **Any other Xbox-style gamepad**, with the pointer on the right stick.
+- **Keyboard and mouse**, with the mouse as the pointer.
 
 | | Gamepad (Xbox names) | Keyboard and mouse |
 |---|---|---|
@@ -106,12 +112,16 @@ mouse as the pointer.
 3. Point at the middle of the screen and press **1** to centre the pointer.
    Press it again whenever the pointer is off.
 
+### Gamepads with motion sensors
+
 A gamepad with a gyroscope (Switch Pro Controller, DualShock 4, DualSense) also
 moves the pointer as you turn it, and shaking it spins; press the right stick to
 centre. The menu turns that off, and sets how fast the pointer follows your hand.
 
 On a Nintendo gamepad A and B are the ones printed on it, as the game's screen
 shows them; the other buttons go by place.
+
+### Changing the controls
 
 **Esc** opens the menu, where the controls can be changed, and **F11** is full
 screen. The same bindings are in `game\keys.txt`, a text file (`build/keys.txt`
