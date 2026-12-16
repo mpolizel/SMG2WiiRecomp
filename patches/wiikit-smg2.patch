@@ -895,10 +895,10 @@ index 0000000..c07fc1f
 +void jaudio_receive(uint32_t mail);
 diff --git a/runtime/menu.cpp b/runtime/menu.cpp
 new file mode 100644
-index 0000000..b07f7c0
+index 0000000..9146e98
 --- /dev/null
 +++ b/runtime/menu.cpp
-@@ -0,0 +1,710 @@
+@@ -0,0 +1,787 @@
 +// wiikit runtime — the port's menu (menu.h): channels on a light screen, a bar
 +// with the clock, lists of settings. All of it is drawn here, from rounded
 +// boxes, and no picture or font is shipped.
@@ -906,6 +906,8 @@ index 0000000..b07f7c0
 +#include "gl.h"
 +#include "rt.h"
 +#include "settings.h"
++#include "wiimote.h"
++#include "wiipair.h"
 +#include <SDL3/SDL.h>
 +#include <algorithm>
 +#include <cmath>
@@ -1138,7 +1140,7 @@ index 0000000..b07f7c0
 +}
 +
 +// ---- the menu ---------------------------------------------------------------------------------
-+enum Page { HOME, PICTURE, HDR, CONTROLS, KEYS, PADS, SOUND, LANGUAGE, ASK_RESTART, ASK_QUIT };
++enum Page { HOME, PICTURE, HDR, CONTROLS, KEYS, PADS, SOUND, LANGUAGE, ASK_RESTART, ASK_QUIT, REMOTE };
 +struct Row {
 +    std::string name, value, about;
 +    std::function<void(int)> change;                 // -1 or +1: a choice
@@ -1271,6 +1273,7 @@ index 0000000..b07f7c0
 +    case CONTROLS:
 +        v.push_back(button(T("Keyboard and mouse", "Teclado e mouse"), T("Choose the key for each action.", "Escolha a tecla de cada ação."), [] { go(KEYS); }));
 +        v.push_back(button(T("Gamepad buttons", "Botões do controle"), T("Choose the button for each action.", "Escolha o botão de cada ação."), [] { go(PADS); }));
++        v.push_back(button("Wii Remote", T("Connect a real one over Bluetooth.", "Conecte um de verdade por Bluetooth."), [] { go(REMOTE); }));
 +        v.push_back(key_choice(T("Motion pointer", "Ponteiro por movimento"), "Motion", "On", T("On", "Ligado"), "Off", T("Off", "Desligado"),
 +            T("A pad with a gyroscope points as you turn it, and spins as you shake it.", "Um controle com giroscópio aponta quando você o gira, e gira o Mario quando sacudido.")));
 +        v.push_back(key_number(T("Motion speed", "Velocidade do movimento"), "Remote Speed", 0.2f, 4.0f, 0.1f,
@@ -1433,6 +1436,76 @@ index 0000000..b07f7c0
 +    else if ((in.click && b) || (in.ok && focus == 1)) result = quit ? MenuResult::Quit : MenuResult::Restart;
 +}
 +
++// A real Wii Remote: pairing it, and what to do then.
++void remote(const MenuInput& in) {
++    const float w = std::min(W - 80, 1120.0f), x = (W - w) / 2;
++    const WiimoteState r = wiimote_state();
++    const PairState p = pair_state();
++    const bool busy = !r.connected && (p == PairState::Searching || p == PairState::Again || p == PairState::Pairing);
++    if (r.connected && p != PairState::Idle && p != PairState::Pairing) pair_cancel();
++
++    text("Wii Remote", x + 6, 50, 36, INK);
++    draw(BOX, x, 84, w, 3, BLUE, BLUE, 1.5f);
++    std::string state, hint;
++    if (r.connected) {
++        state = r.nunchuk ? T("Connected, with its Nunchuk", "Conectado, com o Nunchuk") : T("Connected. Plug the Nunchuk in: the game needs it.", "Conectado. Encaixe o Nunchuk: o jogo precisa dele.");
++        hint = r.gyro ? T("The motion sensor is ready.", "O sensor de movimento está pronto.")
++                      : T("Leave it still on a table for 3 seconds, so the pointer can start.", "Deixe-o parado numa mesa por 3 segundos para o ponteiro funcionar.");
++    } else switch (p) {
++        case PairState::Searching: state = T("Searching... press the red SYNC button now", "Procurando... aperte agora o botão vermelho SYNC"); break;
++        case PairState::Pairing: state = T("Found! Connecting...", "Encontrado! Conectando..."); break;
++        case PairState::Again: state = T("It did not work. Press SYNC again", "Não deu certo. Aperte SYNC de novo"); break;
++        case PairState::Paired: case PairState::Connected: state = T("Paired. Press any button of the Wii Remote", "Pareado. Aperte qualquer botão do Wii Remote"); break;
++        case PairState::Known: state = T("It did not connect", "Ele não conectou");
++            hint = T("Check its batteries and press any button. If it was used on a console since, pair it again.", "Confira as pilhas e aperte qualquer botão. Se ele foi usado num console depois, pareie de novo."); break;
++        case PairState::NoBluetooth: state = T("No Bluetooth", "Sem Bluetooth"); hint = T("This PC has none, or it is off in Windows.", "Este PC não tem, ou está desligado no Windows."); break;
++        case PairState::NotFound: state = T("No Wii Remote found", "Nenhum Wii Remote encontrado"); hint = T("Check its batteries and try again.", "Confira as pilhas e tente de novo."); break;
++        default: state = T("Not connected", "Não conectado"); hint = T("Used here before? Just press any button of it.", "Já usou neste PC? Basta apertar qualquer botão dele."); break;
++    }
++    if (p == PairState::Searching && pair_known()) hint = T("One is paired already: for that one, press any button instead.", "Já há um pareado: para esse, aperte qualquer botão dele.");
++    if (busy && hint.empty()) hint = T("It is inside the battery cover.", "Ele fica dentro da tampa das pilhas.");
++    Color c = r.connected ? rgb(0x3FB56B) : busy ? BLUE : LINE;
++    draw(SHADOW, x, 108, w, 112, {0, 0, 0, 0.12f}, {0, 0, 0, 0.12f}, 20, 0, {}, 7);
++    draw(BOX, x, 106, w, 112, WHITE, rgb(0xF1F4F6), 20, 4, c);
++    float grow = busy ? 4 * std::sin((float)SDL_GetTicks() / 250.0f) : 0;
++    box(x + 40 - grow, 162 - 14 - grow, 28 + 2 * grow, 28 + 2 * grow, 14 + grow, c);
++    text(state, x + 100, hint.empty() ? 162 : 145, 28, INK, 0, w - 130);
++    if (!hint.empty()) text(hint, x + 100, 184, 20, SOFT, 0, w - 130);
++
++    const char* steps[] = {
++        T("Turn Bluetooth on in Windows and choose Connect below.", "Ligue o Bluetooth no Windows e escolha Conectar, abaixo."),
++        T("Press the red SYNC button inside the Remote's battery cover. Only the first time: later, any button connects it.",
++          "Aperte o botão vermelho SYNC, dentro da tampa das pilhas. Só na primeira vez: depois, qualquer botão conecta."),
++        T("Leave it still on a table for about 3 seconds.", "Deixe-o parado numa mesa por uns 3 segundos."),
++        T("Back in the game, point at the middle of the screen and press 1. Again whenever the pointer is off.",
++          "De volta ao jogo, aponte para o centro da tela e aperte 1. Repita sempre que o ponteiro sair do lugar.")};
++    for (int i = 0; i < 4; ++i) {
++        float y = 268 + (float)i * 58;
++        box(x + 12, y - 19, 38, 38, 19, BLUE);
++        text(std::to_string(i + 1), x + 31, y - 1, 22, WHITE, 1);
++        text(steps[i], x + 68, y - 1, 21, INK, 0, w - 80);
++    }
++    text(T("No sensor bar is needed. The pointer needs a MotionPlus, plugged in or built in; without one, use the mouse.",
++           "Não precisa de barra de sensor. O ponteiro precisa do MotionPlus, encaixado ou embutido; sem ele, use o mouse."), W / 2, 498, 18, SOFT, 1, w);
++
++    draw(BOX, 0, H - 138, W, 138, rgb(0xEEF1F3), rgb(0xCBD2D7), 0);
++    draw(BOX, 0, H - 138, W, 3, BLUE, BLUE);
++    const float by = H - 72, cw = 340, cx = x + w - cw;
++    const bool can = !r.connected && p != PairState::Pairing;
++    if (in.dx) focus ^= 1;
++    if (!can) focus = 1;
++    const bool on_go = can && over(cx, by, cw, 52), on_back = over(x, by, 210, 52);
++    if (at.moved && on_go) focus = 0;
++    if (at.moved && on_back) focus = 1;
++    pill(T("Back", "Voltar"), x, by, 210, focus == 1);
++    if (can) pill(busy ? T("Stop searching", "Parar de procurar") : p == PairState::Known ? T("Pair it again", "Parear de novo") : T("Connect", "Conectar"), cx, by, cw, focus == 0);
++    if (in.back || (in.click && on_back) || (in.ok && focus == 1)) { pair_cancel(); go(CONTROLS); focus = 2; }
++    else if (can && ((in.click && on_go) || (in.ok && focus == 0))) {
++        if (busy) pair_cancel();
++        else pair_start(p == PairState::Known ? 90 : 60, p == PairState::Known, [](const char* l) { rt_log("wiipair: %s", l); });
++    }
++}
++
 +void list(const MenuInput& in) {
 +    static const char* titles[][2] = {{"", ""}, {"Picture", "Imagem"}, {"HDR", "HDR"}, {"Controls", "Controles"}, {"Keyboard and mouse", "Teclado e mouse"},
 +                                      {"Gamepad buttons", "Botões do controle"}, {"Sound", "Som"}, {"Language", "Idioma"}};
@@ -1580,7 +1653,9 @@ index 0000000..b07f7c0
 +    background();
 +    if (page == HOME) home(in);
 +    else if (page == ASK_QUIT || page == ASK_RESTART) { bar(); ask(in); }
++    else if (page == REMOTE) remote(in);
 +    else list(in);
++    if (in.close) { pair_cancel(); result = MenuResult::Resume; }
 +    if (at.on) {
 +        draw(HAND, at.x - 16, at.y - 4, 52, 60, {0, 0, 0, 0.22f}, {0, 0, 0, 0.22f});
 +        draw(HAND, at.x - 20, at.y - 9, 52, 60, WHITE, rgb(0xE6F5FB), 0, 3, rgb(0x2E7FA5));
@@ -1605,16 +1680,18 @@ index 0000000..b07f7c0
 +    std::wstring cmd = GetCommandLineW();
 +    STARTUPINFOW si = {};
 +    si.cb = sizeof si;
++    si.dwFlags = STARTF_USESTDHANDLES;                  // its log goes on where this one's went
++    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE); si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE); si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
 +    PROCESS_INFORMATION pi = {};
 +    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) rt_log("menu: cannot start again: %lu", GetLastError());
 +#endif
 +}
 diff --git a/runtime/menu.h b/runtime/menu.h
 new file mode 100644
-index 0000000..8ed284f
+index 0000000..3d0f565
 --- /dev/null
 +++ b/runtime/menu.h
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,37 @@
 +// wiikit runtime — the port's menu (Esc): the picture, the sound, the
 +// controls. Drawn with OpenGL over the paused game; its text comes from a
 +// font of the system (Windows only: elsewhere menu_ready says no).
@@ -1627,6 +1704,7 @@ index 0000000..8ed284f
 +    float x = 0, y = 0;                      // the pointer, in pixels
 +    bool pointer = false, moved = false;     // it is over the window; it moved since the last frame
 +    bool ok = false, click = false, back = false;   // pressed now: A or Enter; the pointer's button; B or Esc
++    bool close = false;                      // HOME: back to the game from any page
 +    int dx = 0, dy = 0;                      // a step of the D-pad or the arrows
 +    float wheel = 0;
 +    std::string captured;                    // the key or button pressed, while menu_capture() asks for one
@@ -1697,7 +1775,7 @@ index daf73d5..d00042d 100644
  // A block the AI DMA starts playing: frames of big-endian 16-bit stereo,
  // right then left, as the Wii's AI reads them.
 diff --git a/runtime/runtime.cmake b/runtime/runtime.cmake
-index 1f97bc4..827b795 100644
+index 1f97bc4..62fefbb 100644
 --- a/runtime/runtime.cmake
 +++ b/runtime/runtime.cmake
 @@ -10,8 +10,8 @@ set(_rt ${CMAKE_CURRENT_LIST_DIR})
@@ -1706,11 +1784,17 @@ index 1f97bc4..827b795 100644
  add_library(wiikit_hw OBJECT ${_rt}/os.cpp ${_rt}/hw.cpp ${_rt}/gx.cpp ${_rt}/ios.cpp ${_rt}/sysconf.cpp
 -            ${_rt}/disc.cpp ${_rt}/boot.cpp ${_rt}/wpad.cpp ${_rt}/ax.cpp ${_rt}/audio.cpp
 -            ${_rt}/video.cpp ${_rt}/gxshader.cpp ${_rt}/gxtex.cpp)
-+            ${_rt}/disc.cpp ${_rt}/boot.cpp ${_rt}/wpad.cpp ${_rt}/wiimote.cpp ${_rt}/ax.cpp ${_rt}/jaudio.cpp ${_rt}/audio.cpp
++            ${_rt}/disc.cpp ${_rt}/boot.cpp ${_rt}/wpad.cpp ${_rt}/wiimote.cpp ${_rt}/wiipair.cpp ${_rt}/ax.cpp ${_rt}/jaudio.cpp ${_rt}/audio.cpp
 +            ${_rt}/video.cpp ${_rt}/hdr.cpp ${_rt}/menu.cpp ${_rt}/settings.cpp ${_rt}/gxshader.cpp ${_rt}/gxtex.cpp)
  find_package(SDL3 REQUIRED CONFIG)
  target_link_libraries(wiikit_hw PUBLIC SDL3::SDL3)
  foreach(t wiikit_core wiikit_stub wiikit_hw)
+@@ -21,4 +21,5 @@ add_executable(wiiboot ${_rt}/wiiboot.cpp)
+ target_link_libraries(wiiboot wiikit_core wiikit_hw recomp)
+ if(WIN32)
+   target_link_libraries(wiiboot winmm)
++  target_link_options(wiiboot PRIVATE -Wl,--subsystem,windows)   # no console window beside the game
+ endif()
 diff --git a/runtime/settings.cpp b/runtime/settings.cpp
 new file mode 100644
 index 0000000..661e88e
@@ -1808,7 +1892,7 @@ index 0000000..19ffc97
 +void settings_load(const std::string& path);
 +void settings_save();
 diff --git a/runtime/video.cpp b/runtime/video.cpp
-index 8fa3ddb..3eaf420 100644
+index 8fa3ddb..8337ac6 100644
 --- a/runtime/video.cpp
 +++ b/runtime/video.cpp
 @@ -14,14 +14,19 @@
@@ -2074,7 +2158,7 @@ index 8fa3ddb..3eaf420 100644
 +bool menu_on = false, menu_hush = false;             // the menu is open; the buttons that closed it are still held
 +MenuInput menu_in;
 +void menu_start();
-+void menu_update(const PadState& p);
++void menu_update(const PadState& p, uint32_t w);
 +
 +struct PadName { const char* name; int pad; };
 +const PadName PAD_NAMES[] = {
@@ -2543,12 +2627,13 @@ index 8fa3ddb..3eaf420 100644
      }
      p.buttons |= scripted;
      // the Classic Controllers: channel 1 the keys, the mouse's buttons and
-@@ -1473,16 +1845,374 @@ void update_pad() {
+@@ -1473,16 +1845,393 @@ void update_pad() {
      for (int i = 0; i < 4; ++i)
          if (chan_pad[i] && !(i == 0 && mode == INPUT_MODE_KEYBOARD)) merge(c[i], classic_from_pad(chan_pad[i]));
      update_rumble();
 +    // the menu: Start and Back (Plus and Minus on a Remote) held for a second open it, or a pad's
-+    // guide button when no binding has it; meanwhile, and until its last press ends, the game has no input
++    // guide button when no binding has it, or the Remote's HOME: the game's own HOME menu has only
++    // a Wii to go back to; meanwhile, and until its last press ends, the game has no input
 +    {
 +        static Uint64 since = 0;
 +        static bool guide = false;
@@ -2559,7 +2644,11 @@ index 8fa3ddb..3eaf420 100644
 +        if (!menu_on && menu_ready() && wpad_nunchuk() && ((both && SDL_GetTicks() - since > 1000) || (g && !guide && !bound))) menu_start();
 +        else if (menu_on && g && !guide && menu_capture() < 0) menu_in.back = true;
 +        guide = g;
-+        if (menu_on) menu_update(p);
++        static bool home = false;
++        bool hm = menu_ready() && wpad_nunchuk() && (p.buttons & 0x8000);
++        if (hm && !home) { if (!menu_on) menu_start(); else if (menu_capture() < 0) menu_in.close = true; }
++        home = hm;
++        if (menu_on) menu_update(p, (real_remote ? wiimote_state().buttons : 0) | scripted);
 +        if (menu_hush && !menu_on && !p.buttons && !p.shake) menu_hush = false;
 +        if (menu_on || menu_hush) {
 +            PadState none;
@@ -2718,19 +2807,19 @@ index 8fa3ddb..3eaf420 100644
 +    if (real_remote) wiimote_rumble(false);
 +}
 +// The menu's input: always the same keys and buttons, whatever is bound.
-+void menu_update(const PadState& p) {
++void menu_update(const PadState& p, uint32_t w) {        // w: a Remote's buttons
 +    static bool held[4] = {}, had_ok = true, had_back = true;
 +    static Uint64 next = 0;
 +    static float px = 0, py = 0;
 +    SDL_Gamepad* g = chan_pad[0];
-+    uint32_t w = real_remote ? wiimote_state().buttons : 0;
++    static bool stepped = false;                     // the D-pad chose last: a hand's tremble does not take it back
 +    float lx = 0, ly = 0;
 +    if (g) stick(g, SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, lx, ly, 0.5f);
 +    auto b = [&](int i) { return g && pad_button(g, i); };
 +    if (menu_capture() >= 0) { had_ok = had_back = true; return; }
 +    bool ok = b(SDL_GAMEPAD_BUTTON_SOUTH) || (w & 0x0800), back = b(SDL_GAMEPAD_BUTTON_EAST) || (w & 0x0400);
-+    // the Remote's A is on what it points at
-+    if (ok && !had_ok) { if (w & 0x0800) menu_in.click = true; else menu_in.ok = true; }
++    // the Remote's A is on what it points at, or on what its D-pad chose
++    if (ok && !had_ok) { if ((w & 0x0800) && p.pointer && !stepped) menu_in.click = true; else menu_in.ok = true; }
 +    if (back && !had_back) menu_in.back = true;
 +    had_ok = ok; had_back = back;
 +    const bool* ks = SDL_GetKeyboardState(nullptr);
@@ -2741,9 +2830,11 @@ index 8fa3ddb..3eaf420 100644
 +                   key(SDL_SCANCODE_LEFT) || b(SDL_GAMEPAD_BUTTON_DPAD_LEFT) || (w & 0x0001) || lx < -0.3f,
 +                   key(SDL_SCANCODE_RIGHT) || b(SDL_GAMEPAD_BUTTON_DPAD_RIGHT) || (w & 0x0002) || lx > 0.3f};
 +    Uint64 t = SDL_GetTicks();
++    bool any = false;
 +    for (int i = 0; i < 4; ++i) {
 +        bool step = now[i] && (!held[i] || t >= next);
 +        if (step) {
++            any = true;
 +            next = t + (held[i] ? 110 : 420);
 +            (i < 2 ? menu_in.dy : menu_in.dx) = i % 2 ? 1 : -1;
 +        }
@@ -2765,8 +2856,20 @@ index 8fa3ddb..3eaf420 100644
 +    if (p.pointer && (!mouse || std::hypot(x - mx * d, y - my * d) > 3)) by_mouse = false;
 +    if (by_mouse && mouse) { x = mx * d; y = my * d; }
 +    menu_in.pointer = (by_mouse && mouse) || p.pointer;
-+    menu_in.moved = menu_in.pointer && std::hypot(x - px, y - py) > 1;
++    if (menu_in.pointer && std::hypot(x - px, y - py) > 1) menu_in.moved = true;   // until a frame has seen it
 +    menu_in.x = px = x; menu_in.y = py = y;
++    // moved by hand, the pointer is back with a swing: a tenth of the
++    // picture's height away from where it has been resting
++    static float ax = 0, ay = 0;
++    static Uint64 at = 0;
++    if (any && !(by_mouse && mouse)) { if (!stepped) { ax = x; ay = y; } stepped = true; }
++    if (stepped) {
++        float f = std::min(1.0f, (float)(t - at) / 1000.0f);
++        if (!p.pointer || (by_mouse && mouse) || (!any && std::hypot(x - ax, y - ay) > r.h * 0.1f)) stepped = false;
++        ax += (x - ax) * f; ay += (y - ay) * f;
++        if (stepped) menu_in.pointer = menu_in.moved = false;
++    }
++    at = t;
 +}
 +// An event while the menu is open; the new key, when it asks for one.
 +void menu_event(const SDL_Event& e) {
@@ -2919,7 +3022,7 @@ index 8fa3ddb..3eaf420 100644
      glDisable(GL_SCISSOR_TEST);
      glColorMask(1, 1, 1, 1);
      glClearColor(0, 0, 0, 1);
-@@ -1495,9 +2225,17 @@ void present() {
+@@ -1495,9 +2244,17 @@ void present() {
          int dx = (int)std::lround(r.x), dy = (int)std::lround(r.y);
          int dw = (int)std::lround(r.w), dh = (int)std::lround(r.h);
          glNamedFramebufferTexture(copy_fbo, GL_COLOR_ATTACHMENT0, t.name, 0);
@@ -2938,7 +3041,7 @@ index 8fa3ddb..3eaf420 100644
      if (opt.dump_dir && cnt.presents % (uint64_t)opt.dump_every == 0 && ww > 0 && wh > 0) {
          std::vector<uint8_t> px((size_t)ww * wh * 4), flip(px.size());   // the window, as shown
          glReadPixels(0, 0, ww, wh, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-@@ -1507,7 +2245,9 @@ void present() {
+@@ -1507,7 +2264,9 @@ void present() {
          std::snprintf(name, sizeof name, "/frame_%06llu.png", (unsigned long long)cnt.presents);
          write_png(std::string(opt.dump_dir) + name, ww, wh, flip.data());
      }
@@ -2949,7 +3052,7 @@ index 8fa3ddb..3eaf420 100644
  }
  
  void setup() {
-@@ -1589,7 +2329,20 @@ void setup() {
+@@ -1589,7 +2348,20 @@ void setup() {
  
  // ---- the game's side ------------------------------------------------------------------------------
  bool video_enabled() { return opt.enabled; }
@@ -2971,7 +3074,7 @@ index 8fa3ddb..3eaf420 100644
  
  VideoPerf g_vperf;
  bool g_vperf_on = std::getenv("WIIKIT_PERF") != nullptr;
-@@ -1691,14 +2444,71 @@ ClassicState video_classic(int chan) {
+@@ -1691,14 +2463,71 @@ ClassicState video_classic(int chan) {
  void video_set_rumble(int chan, bool on) {
      if (chan >= 0 && chan < 4) rumble_want[chan] = on;
  }
@@ -3043,7 +3146,7 @@ index 8fa3ddb..3eaf420 100644
      SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
      SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 5);
      SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-@@ -1708,9 +2518,8 @@ void video_run(const char* title) {
+@@ -1708,9 +2537,8 @@ void video_run(const char* title) {
      // 720 lines at the screen's shape unless --window says otherwise;
      // fullscreen is SDL's borderless one at the desktop's mode: the other
      // windows stay, and the picture keeps its shape with bars at the sides
@@ -3054,7 +3157,7 @@ index 8fa3ddb..3eaf420 100644
      win = SDL_CreateWindow(title, w0, h0, wflags);
      if (!win) rt_die("video: SDL_CreateWindow: %s", SDL_GetError());
      SDL_GLContext ctx = SDL_GL_CreateContext(win);
-@@ -1719,6 +2528,13 @@ void video_run(const char* title) {
+@@ -1719,6 +2547,13 @@ void video_run(const char* title) {
      SDL_GL_SetSwapInterval(0);                   // VI paces the presents
      if (!gl_load()) rt_die("video: OpenGL functions missing");
      rt_log("video: %s, %s", (const char*)glGetString(GL_RENDERER), (const char*)glGetString(GL_VERSION));
@@ -3068,7 +3171,7 @@ index 8fa3ddb..3eaf420 100644
      if (debug) {
          glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
          glDebugMessageCallback(gl_debug, nullptr);
-@@ -1726,42 +2542,67 @@ void video_run(const char* title) {
+@@ -1726,42 +2561,67 @@ void video_run(const char* title) {
      wake = SDL_CreateSemaphore(0);
      load_keys(opt.keys.empty() ? std::string("keys.txt") : opt.keys);
      if (opt.scale <= 0) {
@@ -3142,7 +3245,7 @@ index 8fa3ddb..3eaf420 100644
                  const SDL_MessageBoxButtonData buttons[] = {
                      {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 0, "Resume"},
                      {0, 1, "Quit"}};
-@@ -1769,21 +2610,27 @@ void video_run(const char* title) {
+@@ -1769,21 +2629,27 @@ void video_run(const char* title) {
                                            2, buttons, nullptr};
                  int choice = 0;
                  SDL_SetWindowRelativeMouseMode(win, false);
@@ -3170,7 +3273,7 @@ index 8fa3ddb..3eaf420 100644
          {
              bool rel = want_relative && (SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS);
              if (rel != SDL_GetWindowRelativeMouseMode(win)) SDL_SetWindowRelativeMouseMode(win, rel);
-@@ -1798,21 +2645,29 @@ void video_run(const char* title) {
+@@ -1798,21 +2664,29 @@ void video_run(const char* title) {
              double s = std::chrono::duration<double>(now - t_title).count();
              char buf[256];
              std::snprintf(buf, sizeof buf, "%s  |  %.1f fps", base_title.c_str(), (double)(cnt.frames - frames_then) / s);
@@ -3203,7 +3306,7 @@ index 8fa3ddb..3eaf420 100644
              Chunk c;
              {
                  std::lock_guard<std::mutex> lk(qmx);
-@@ -1834,14 +2689,24 @@ void video_run(const char* title) {
+@@ -1834,14 +2708,24 @@ void video_run(const char* title) {
              busy = true;
              if (retraces.load() != seen) break;
          }
@@ -3267,7 +3370,7 @@ index 3853216..63beec4 100644
  // A Classic Controller on each of the four channels (for a game that plays
  // with one: wpad_set_classic). Gamepads (SDL's: XInput, DualShock and
 diff --git a/runtime/wiiboot.cpp b/runtime/wiiboot.cpp
-index 245344a..dd1221b 100644
+index 245344a..3126a1b 100644
 --- a/runtime/wiiboot.cpp
 +++ b/runtime/wiiboot.cpp
 @@ -33,6 +33,7 @@
@@ -3278,7 +3381,27 @@ index 245344a..dd1221b 100644
  #include "video.h"
  #include <algorithm>
  #include <chrono>
-@@ -47,9 +48,9 @@ int main(int argc, char** argv) {
+@@ -40,16 +41,29 @@
+ #include <cstring>
+ #include <string>
+ #include <thread>
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#define NOMINMAX
++#include <windows.h>
++#endif
+ 
+ int main(int argc, char** argv) {
++#ifdef _WIN32
++    // Built without a console (no black window beside the game): what it says
++    // goes to the terminal it was started from, if it was and is not redirected.
++    if (!GetStdHandle(STD_OUTPUT_HANDLE) && !GetStdHandle(STD_ERROR_HANDLE) && AttachConsole(ATTACH_PARENT_PROCESS)) {
++        std::freopen("CONOUT$", "w", stdout);
++        std::freopen("CONOUT$", "w", stderr);
++    }
++#endif
+     if (argc < 2) {
+         std::fprintf(stderr, "usage: wiiboot EXTRACT_DIR [--nand DIR] [--fonts DIR] [--symbols symbols.tsv] "
                               "[--mmio-log] [--watch SECONDS]\n"
                               "                            [--no-video] [--no-audio] [--scale N] [--frames-ahead N] "
                               "[--dump DIR] [--dump-every N] [--quit-after SECONDS]\n"
@@ -3290,7 +3413,7 @@ index 245344a..dd1221b 100644
          return 2;
      }
      int watch = 0;
-@@ -57,8 +58,20 @@ int main(int argc, char** argv) {
+@@ -57,8 +71,20 @@ int main(int argc, char** argv) {
      VideoOptions vo;
      SysconfOptions so;
      std::string root = argv[1], nand = root + "/../nand", fonts = root + "/../fonts";
@@ -3312,7 +3435,7 @@ index 245344a..dd1221b 100644
          else if (!std::strcmp(argv[i], "--fonts") && i + 1 < argc) fonts = argv[++i];
          else if (!std::strcmp(argv[i], "--symbols") && i + 1 < argc) rt_load_symbols(argv[++i]);
          else if (!std::strcmp(argv[i], "--mmio-log")) g_mmio_log = true;
-@@ -72,16 +85,23 @@ int main(int argc, char** argv) {
+@@ -72,16 +98,23 @@ int main(int argc, char** argv) {
          else if (!std::strcmp(argv[i], "--quit-after") && i + 1 < argc) vo.quit_after = std::atof(argv[++i]);
          else if (!std::strcmp(argv[i], "--aspect") && i + 1 < argc) {
              std::string a = argv[++i];
@@ -3749,6 +3872,245 @@ index 0000000..f3d2c2c
 +bool wiimote_acc(double age, float remote[3], float nunchuk[3]);
 +void wiimote_rumble(bool on);
 +void wiimote_stop();                         // at exit: the motor off
+diff --git a/runtime/wiipair.cpp b/runtime/wiipair.cpp
+new file mode 100644
+index 0000000..a4f956c
+--- /dev/null
++++ b/runtime/wiipair.cpp
+@@ -0,0 +1,204 @@
++// wiikit runtime — pairs a Wii Remote (wiipair.h).
++//
++// Windows' own dialog asks for a PIN that cannot be typed: the Remote's is
++// six raw bytes, this PC's Bluetooth address backwards when its red SYNC
++// button was pressed. This answers with them, then turns the Remote's HID
++// service on, so that it is a HID device to every program. Windows'
++// Bluetooth libraries are loaded when asked for: no PC needs them to play.
++#include "wiipair.h"
++#include <atomic>
++
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <winsock2.h>
++#include <windows.h>
++#include <bluetoothapis.h>
++#include <cstdarg>
++#include <cstdio>
++#include <cstring>
++#include <cwchar>
++#include <mutex>
++#include <thread>
++
++namespace {
++std::atomic<PairState> now{PairState::Idle};
++std::atomic<bool> running{false}, stop{false}, known{false};
++void (*say_line)(const char*) = nullptr;
++std::mutex ends;                             // a search ends and another starts, one at a time
++HANDLE radio = nullptr;
++BLUETOOTH_ADDRESS host_addr;
++const GUID kHid = {0x00001124, 0x0000, 0x1000, {0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB}};
++
++void say(const char* f, ...) {
++    if (!say_line) return;
++    char b[256];
++    va_list a;
++    va_start(a, f);
++    std::vsnprintf(b, sizeof b, f, a);
++    va_end(a);
++    say_line(b);
++}
++
++#define BT_CALLS(X) X(BluetoothFindFirstRadio) X(BluetoothFindRadioClose) X(BluetoothGetRadioInfo) X(BluetoothFindFirstDevice) \
++    X(BluetoothFindNextDevice) X(BluetoothFindDeviceClose) X(BluetoothGetDeviceInfo) X(BluetoothRemoveDevice) \
++    X(BluetoothRegisterForAuthenticationEx) X(BluetoothUnregisterAuthentication) X(BluetoothAuthenticateDeviceEx) \
++    X(BluetoothSendAuthenticationResponseEx) X(BluetoothEnumerateInstalledServices) X(BluetoothSetServiceState)
++struct {
++#define X(n) decltype(&::n) n;
++    BT_CALLS(X)
++#undef X
++} bt;
++bool load() {
++    static const bool ok = [] {
++        HMODULE m[2] = {LoadLibraryExW(L"bluetoothapis.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32),
++                        LoadLibraryExW(L"bthprops.cpl", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)};
++        auto get = [&](const char* n) {
++            FARPROC p = nullptr;
++            for (HMODULE h : m) if (!p && h) p = GetProcAddress(h, n);
++            if (!p) say("no %s on this Windows", n);
++            return (void*)p;
++        };
++        bool all = true;
++#define X(n) all &= (bt.n = (decltype(&::n))get(#n)) != nullptr;
++        BT_CALLS(X)
++#undef X
++        return all;
++    }();
++    return ok;
++}
++
++BOOL CALLBACK answer(LPVOID, PBLUETOOTH_AUTHENTICATION_CALLBACK_PARAMS p) {
++    BLUETOOTH_AUTHENTICATE_RESPONSE r{};
++    r.bthAddressRemote = p->deviceInfo.Address;
++    r.authMethod = p->authenticationMethod;
++    if (p->authenticationMethod == BLUETOOTH_AUTHENTICATION_METHOD_LEGACY) {
++        std::memcpy(r.pinInfo.pin, host_addr.rgBytes, 6);      // least significant byte first: backwards
++        r.pinInfo.pinLength = 6;
++    }
++    // on a handle of its own: the authentication waits on `radio`, whose requests run one at a time
++    DWORD e = bt.BluetoothSendAuthenticationResponseEx(nullptr, &r);
++    say("  PIN sent (%lu)", e);
++    return TRUE;
++}
++
++bool is_remote(const BLUETOOTH_DEVICE_INFO& d) { return std::wcsncmp(d.szName, L"Nintendo RVL-CNT", 16) == 0; }
++bool connected(BLUETOOTH_DEVICE_INFO d) { return bt.BluetoothGetDeviceInfo(radio, &d) == ERROR_SUCCESS && d.fConnected; }
++
++bool pair(BLUETOOTH_DEVICE_INFO d) {
++    now = PairState::Pairing;
++    say("Found %ls. Pairing...", d.szName);
++    HBLUETOOTH_AUTHENTICATION_REGISTRATION reg = nullptr;
++    DWORD e = bt.BluetoothRegisterForAuthenticationEx(&d, &reg, answer, nullptr);
++    if (e) say("  register: error %lu", e);
++    e = bt.BluetoothAuthenticateDeviceEx(nullptr, radio, &d, nullptr, MITMProtectionNotRequired);
++    say("  authentication: %s (%lu)", e ? "failed" : "ok", e);
++    if (reg) bt.BluetoothUnregisterAuthentication(reg);
++    if (e) return false;
++    DWORD ns = 0;                                              // makes the Remote keep the pairing, as Dolphin found
++    bt.BluetoothEnumerateInstalledServices(radio, &d, &ns, nullptr);
++    e = bt.BluetoothSetServiceState(radio, &d, &kHid, BLUETOOTH_SERVICE_ENABLE);
++    say("  HID service: %s (%lu)", e ? "failed" : "ok", e);
++    if (e) return false;
++    for (int i = 0; i < 40; ++i) {
++        if (connected(d)) { now = PairState::Connected; say("Connected."); return true; }
++        if (i == 6) { now = PairState::Paired; say("Paired, but not connected yet: press any button of the Remote."); }
++        Sleep(500);
++    }
++    now = PairState::Paired;
++    return true;
++}
++
++// The Remotes paired already; forget: those not connected lose it.
++bool paired_ones(bool forget) {
++    BLUETOOTH_DEVICE_SEARCH_PARAMS sp{};
++    sp.dwSize = sizeof sp;
++    sp.fReturnAuthenticated = sp.fReturnRemembered = TRUE;
++    sp.hRadio = radio;
++    BLUETOOTH_DEVICE_INFO d{};
++    d.dwSize = sizeof d;
++    BLUETOOTH_ADDRESS old[16];
++    int n = 0;
++    if (HBLUETOOTH_DEVICE_FIND f = bt.BluetoothFindFirstDevice(&sp, &d)) {
++        do if (is_remote(d) && (d.fRemembered || d.fAuthenticated) && !d.fConnected && n < 16) old[n++] = d.Address;
++        while (bt.BluetoothFindNextDevice(f, &d));
++        bt.BluetoothFindDeviceClose(f);
++    }
++    if (!forget) return n > 0;
++    for (int i = 0; i < n; ++i) say("Forgetting the old pairing (%lu).", bt.BluetoothRemoveDevice(&old[i]));
++    return false;
++}
++
++PairState search(int seconds, bool renew) {
++    if (!load()) return PairState::NoBluetooth;
++    BLUETOOTH_FIND_RADIO_PARAMS rp{sizeof rp};
++    HBLUETOOTH_RADIO_FIND rf = bt.BluetoothFindFirstRadio(&rp, &radio);
++    if (!rf) { say("No Bluetooth on this PC, or it is off (%lu).", GetLastError()); return PairState::NoBluetooth; }
++    bt.BluetoothFindRadioClose(rf);
++    BLUETOOTH_RADIO_INFO ri{};
++    ri.dwSize = sizeof ri;
++    if (bt.BluetoothGetRadioInfo(radio, &ri)) { say("The Bluetooth radio does not answer."); return PairState::NoBluetooth; }
++    host_addr = ri.address;
++    known = paired_ones(renew);
++    if (known) say("A Wii Remote is paired with this PC already: press any button of it, and it connects.");
++    say("Press the red SYNC button inside the Remote's battery cover. Searching...");
++    for (ULONGLONG t0 = GetTickCount64(); !stop && GetTickCount64() - t0 < (ULONGLONG)seconds * 1000;) {
++        BLUETOOTH_DEVICE_SEARCH_PARAMS sp{};
++        sp.dwSize = sizeof sp;
++        sp.fReturnAuthenticated = sp.fReturnRemembered = sp.fReturnUnknown = sp.fReturnConnected = TRUE;
++        sp.fIssueInquiry = TRUE;
++        sp.cTimeoutMultiplier = 3;                             // x 1.28 s
++        sp.hRadio = radio;
++        BLUETOOTH_DEVICE_INFO d{};
++        d.dwSize = sizeof d;
++        HBLUETOOTH_DEVICE_FIND f = bt.BluetoothFindFirstDevice(&sp, &d);
++        if (!f) { Sleep(300); continue; }
++        bool done = false;
++        do {
++            if (stop || !is_remote(d)) continue;
++            if (d.fConnected && d.fAuthenticated) { say("%ls is already connected.", d.szName); now = PairState::Connected; done = true; break; }
++            // One paired already is listed as just seen though it is off: there
++            // is no telling whether it answered, and pairing it again starts by
++            // forgetting it. That is for the player to ask (renew).
++            if (d.fRemembered || d.fAuthenticated) continue;
++            if (pair(d)) { done = true; break; }
++            now = PairState::Again;
++            say("Press SYNC again.");
++        } while (bt.BluetoothFindNextDevice(f, &d));
++        bt.BluetoothFindDeviceClose(f);
++        if (done) return now;
++    }
++    if (stop) return PairState::Idle;
++    say(known ? "It did not connect." : "No Wii Remote found.");
++    return known ? PairState::Known : PairState::NotFound;
++}
++}  // namespace
++
++void pair_start(int seconds, bool renew, void (*log)(const char*)) {
++    std::lock_guard<std::mutex> lk(ends);
++    stop = false;                                              // one just cancelled goes on
++    if (now != PairState::Pairing) now = PairState::Searching;
++    if (running.exchange(true)) return;
++    say_line = log;
++    std::thread([seconds, renew] {
++        PairState s = search(seconds, renew);
++        std::lock_guard<std::mutex> lk(ends);
++        if (radio) { CloseHandle(radio); radio = nullptr; }
++        now = s;
++        running = false;
++    }).detach();
++}
++void pair_cancel() {
++    stop = true;
++    PairState s = now;
++    if (s != PairState::Pairing) now = PairState::Idle;
++}
++PairState pair_state() { return now; }
++bool pair_known() { return known; }
++
++#else
++static std::atomic<PairState> now{PairState::Idle};
++void pair_start(int, bool, void (*)(const char*)) { now = PairState::NoBluetooth; }
++void pair_cancel() { now = PairState::Idle; }
++PairState pair_state() { return now; }
++bool pair_known() { return false; }
++#endif
+diff --git a/runtime/wiipair.h b/runtime/wiipair.h
+new file mode 100644
+index 0000000..be27d67
+--- /dev/null
++++ b/runtime/wiipair.h
+@@ -0,0 +1,23 @@
++// wiikit runtime — pairs a Wii Remote with this PC over Bluetooth, for good:
++// after it, any button of the Remote connects it again. Windows only:
++// elsewhere pair_start() says PairState::NoBluetooth.
++#pragma once
++
++enum class PairState {
++    Idle,
++    NoBluetooth,                             // none on this PC, or it is off
++    Searching,                               // waiting for the red SYNC button
++    Pairing,
++    Again,                                   // it did not work: SYNC once more (still searching)
++    Paired,                                  // paired, but not connected: any button of the Remote
++    Connected,
++    NotFound,                                // the time is over
++    Known                                    // one is paired already, and did not connect: its button, or pair_start(renew)
++};
++// Searches, on a thread of its own; nothing while one runs. A Remote paired
++// already is left as it is, unless `renew`: those not connected are forgotten,
++// so that SYNC pairs them anew.
++void pair_start(int seconds, bool renew, void (*log)(const char* line) = nullptr);
++void pair_cancel();                          // stops searching; a pairing begun goes on to its end
++PairState pair_state();
++bool pair_known();                           // the search found one paired already, not connected
 diff --git a/runtime/wpad.cpp b/runtime/wpad.cpp
 index 7e95621..9e991b3 100644
 --- a/runtime/wpad.cpp

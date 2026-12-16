@@ -61,13 +61,13 @@ Press **Esc** in the game to open the menu. The game pauses behind it.
 |---|---|---|
 | Keyboard and mouse | Esc | Mouse, or arrows and Enter; Esc goes back |
 | Gamepad | Hold Start and Back for 1 second | D-pad or left stick; A (bottom button) confirms, B (right button) goes back |
-| Wii Remote | Hold + and - for 1 second | Point and press A; B goes back |
+| Wii Remote | HOME | Point, or use the D-pad, and press A; B goes back, HOME closes it |
 
 | Channel | What is in it |
 |---|---|
 | Picture | Full screen, 16:9 or the whole ultrawide screen, internal resolution, texture filter, 60 Hz full screen, frames per second |
 | HDR | On or off, picture brightness, brightest point, highlights |
-| Controls | Every key and button, pointer and motion speed, stick dead zone, the defaults again |
+| Controls | Connecting a Wii Remote, every key and button, pointer and motion speed, stick dead zone, the defaults again |
 | Sound | Volume |
 | Language | The game's (English, French, Spanish) and the menu's (English, Portuguese) |
 
@@ -105,12 +105,18 @@ The PC needs Bluetooth. No sensor bar is needed: the pointer comes from a
 **MotionPlus** (the add-on, or a Remote with it inside). Without one, use the
 mouse as the pointer.
 
-1. Open `Pair Wii Remote.exe` and press the red **SYNC** button inside the
-   Remote's battery cover. Once is enough: later, any button connects it. Do not
-   use Windows' own pairing, which asks for a PIN.
-2. With the game open, leave the Remote still on a table for about 3 seconds.
-3. Point at the middle of the screen and press **1** to centre the pointer.
-   Press it again whenever the pointer is off.
+1. In the game press **Esc**, open **Controls**, **Wii Remote**, and choose
+   **Connect**.
+2. Press the red **SYNC** button inside the Remote's battery cover. Once is
+   enough: later, any button connects it. Do not use Windows' own pairing,
+   which asks for a PIN.
+3. Leave the Remote still on a table for about 3 seconds.
+4. Back in the game, point at the middle of the screen and press **1** to centre
+   the pointer. Press it again whenever the pointer is off.
+
+If it was used on a console since and no longer connects, the same page offers to
+pair it again. `Pair Wii Remote.exe`, beside the game, does the same with the game
+closed.
 
 ### Gamepads with motion sensors
 

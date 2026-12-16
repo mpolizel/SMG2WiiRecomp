@@ -18,7 +18,7 @@ cp wiikit/runtime/{ppc.h,mem.h,hooks.txt} "$d/wiikit/runtime/"
 cp build/names.tsv tools/smg2-hooks.txt "$here/setup.py" "$d/"
 
 # the runtime, built here: our code and wiikit's only
-src="core mem rso os hw gx ios sysconf disc boot wpad wiimote ax jaudio audio video hdr menu settings gxshader gxtex wiiboot"
+src="core mem rso os hw gx ios sysconf disc boot wpad wiimote wiipair ax jaudio audio video hdr menu settings gxshader gxtex wiiboot"
 flags="-O1 -std=gnu++20 -w -ffile-prefix-map=$(cygpath -m "$root")=. -I$(cygpath -m "$root")/wiikit/runtime"
 pids=
 for s in $src; do clang++ $flags -c "wiikit/runtime/$s.cpp" -o "$d/runtime/rt_$s.o" & pids+=" $!"; done
@@ -26,7 +26,7 @@ clang++ $flags -c tools/smg2.cpp -o "$d/runtime/smg2.o" & pids+=" $!"
 for p in $pids; do wait "$p"; done
 (cd "$here" && windres app.rc -O coff -o "$d/runtime/app.o"
  clang++ -O2 -std=gnu++20 -static -s -municode -mwindows launcher.cpp "$(cygpath -m "$d/runtime/app.o")" -lcomdlg32 -o "$(cygpath -m "$out/SMG2WiiRecomp.exe")")
-clang++ -O2 -std=gnu++20 -static -s tools/wiimote-pair.cpp -lbthprops -lbluetoothapis -lws2_32 -o "$out/Pair Wii Remote.exe"
+clang++ -O2 -std=gnu++20 -static -s -Iwiikit/runtime tools/wiimote-pair.cpp wiikit/runtime/wiipair.cpp -o "$out/Pair Wii Remote.exe"
 cp $C/lib/libSDL3.dll.a "$d/runtime/"
 
 # a program and the clang64 libraries it needs

@@ -178,7 +178,7 @@ def build():
     with open(os.path.join(WORK, "link.rsp"), "w") as f:
         f.writelines(f"runtime/{o}\n" for o in sorted(os.listdir(os.path.join(DATA, "runtime"))))
         f.writelines(f"work/{s[:-4]}.o\n" for s in src)
-    call([CLANG, "-static", "-s", "@work/link.rsp", "-lwinmm", "-o", "work/wiiboot.exe"])
+    call([CLANG, "-static", "-s", "@work/link.rsp", "-lwinmm", "-Wl,--subsystem,windows", "-o", "work/wiiboot.exe"])
     for a, b in ((os.path.join(WORK, "wiiboot.exe"), "wiiboot.exe"),
                  (os.path.join(WORK, "cpp", "symbols.tsv"), "symbols.tsv")):
         shutil.copyfile(a, os.path.join(GAME, b))

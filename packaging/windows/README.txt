@@ -15,7 +15,7 @@ Windows may warn about an unknown publisher: the program is not signed.
 Needs: Windows 10 or 11, 64 bits, and a graphics card with OpenGL 4.5.
 
 Settings menu: press Esc in the game (on a gamepad hold Start and Back for a
-second, on a Wii Remote + and -). It has the picture (full screen, ultrawide,
+second, on a Wii Remote press HOME). It has the picture (full screen, ultrawide,
 resolution, HDR), the controls, the sound and the languages.
 
 Controls          Keyboard and mouse           Gamepad (Xbox names)
@@ -29,8 +29,10 @@ Controls          Keyboard and mouse           Gamepad (Xbox names)
   Plus / Minus    Tab / Q                      Start / Back
 
 A real Wii Remote with a Nunchuk works too, over Bluetooth and without a sensor
-bar; the pointer needs a MotionPlus. Open "Pair Wii Remote.exe", once, and press
-the red SYNC button inside the battery cover. In the game, leave the Remote
+bar; the pointer needs a MotionPlus. Press Esc in the game, open Controls, Wii
+Remote, choose Connect, and press the red SYNC button inside the battery cover.
+That is for the first time only: later, any button connects it. ("Pair Wii
+Remote.exe" does the same with the game closed.) Then leave the Remote
 still for 3 seconds, then point at the screen and press 1 to centre the pointer.
 
   Menu, and to change the keys: Esc. Full screen: F11.

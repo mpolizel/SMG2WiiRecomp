@@ -1,6 +1,6 @@
 # Status
 
-## 0.0.2rc (2026-12-16)
+## 0.0.3rc (2026-12-16)
 
 Works: boot, strap and title screens, save file created, file select, the
 storybook prologue, the festival field, the Luma and the spin, Bowser's
@@ -17,8 +17,15 @@ every shake 2 s apart.
 A real Wii Remote (`wiimote.cpp`, 2026-12-16): RVL-CNT-01 with a MotionPlus and a
 Nunchuk over Windows' Bluetooth, about 100 reports a second. Played by hand:
 buttons, stick, pointer, spin and rumble. The gyroscopes' scale and signs were
-checked against gravity through 12 s of turns. `tools/wiimote-pair.cpp` pairs it;
+checked against gravity through 12 s of turns. The menu pairs it
+(`wiipair.cpp`), and so does `tools/wiimote-pair.cpp`;
 `tools/wiimote-test.cpp` shows what is read; `WIIKIT_WIIMOTE=0` leaves it alone.
+A Remote paired already is never forgotten unless the player asks: Windows lists
+it as just seen even when it is off, and 0.0.2rc's pairing tool took that for an
+answer and dropped the pairing.
+
+`wiiboot.exe` is a windows program (`--subsystem,windows`): no console beside the
+game. Started from a terminal it writes there; a redirection works as before.
 
 Sound: voices (ADPCM, PCM), volumes, surround encoded in stereo and reverb are
 mixed in `jaudio.cpp`, written from a disassembly of the game's DSP micro-code
@@ -30,7 +37,8 @@ Nobody has listened to it yet. Silent: formats 32 and 33 (PCM in main memory;
 not seen so far).
 
 The menu (`menu.cpp`, `settings.cpp`): drawn by the runtime over the stopped game,
-with a system font through GDI. Checked on silent runs with a virtual pad: every
+with a system font through GDI. A Remote's HOME opens it in place of the game's HOME menu,
+whose way back to the Wii's menu only ends the game. Checked on silent runs with a virtual pad: every
 page, a button bound again with its conflict removed, the settings kept.
 
 Ultrawide (`smg2.cpp`, `install_wide`; `--aspect 43:18` for tests): the camera, the
@@ -50,6 +58,8 @@ the AI repeating its last blocks. On a recording: 9 s of silence, no step at its
 Known: in full screen about one frame a second is shown late (33 ms between two
 presents), with and without HDR; not in a window. `WIIKIT_PERF=1` tells the longest
 time of each part of the loop. The cause is not known yet.
+Also: once in a while a single pause of 0.3 to 0.8 s in SDL's event loop ("events" in that
+log), seen while the window was otherwise idle; perhaps its search for controllers.
 
 Not yet:
 - Past the start of Sky Station: not played (the first Power Star and on).
