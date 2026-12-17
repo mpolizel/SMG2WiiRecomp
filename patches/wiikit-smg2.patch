@@ -81,7 +81,7 @@ index 3d2da4e..5296218 100644
      X(PFNGLDISABLEPROC, glDisable)                                                                  \
      X(PFNGLVIEWPORTPROC, glViewport)                                                                \
 diff --git a/runtime/gx.cpp b/runtime/gx.cpp
-index f3b4379..17a375c 100644
+index f3b4379..0889e05 100644
 --- a/runtime/gx.cpp
 +++ b/runtime/gx.cpp
 @@ -563,7 +563,6 @@ size_t parse(const uint8_t* p, size_t n, bool in_dl) {
@@ -92,6 +92,36 @@ index f3b4379..17a375c 100644
              if (g_vperf_on) {
                  auto t0 = std::chrono::steady_clock::now();
                  sync_textures();
+@@ -633,17 +632,28 @@ void gx_trace_next_frame() { trace_next = true; }
+ // (GXPeekARGB, GXPeekZ; a game reads the picture's brightness so). The
+ // record so far is handed over, and the renderer reads the EFB back once it
+ // has drawn it; peeks read that copy until anything more is recorded.
++//
++// Waiting for it stops the game until the GPU has drawn everything: on a
++// slower card a game that peeks every frame (Super Mario Galaxy 2 does, for
++// its lens flares) then runs slower than the frame. So only the first peek
++// waits; later ones read what the last read-back brought, a frame or two old,
++// and ask for the next one. WIIKIT_EFB_WAIT=1 waits every time.
+ uint32_t gx_efb_peek(uint32_t a) {
+     static std::mutex mx;
+     static std::vector<uint32_t> argb, z;
+     static uint64_t at = UINT64_MAX;
++    static bool any = false;
++    static const bool wait = [] { const char* e = std::getenv("WIIKIT_EFB_WAIT"); return e && *e == '1'; }();
+     std::lock_guard<std::mutex> lk(mx);
+     ++st.peeks;
+     if (at != rec_total) {
+         ++st.readbacks;
+         hw_run_locked([] { if (!rec.empty()) submit_pending = true; });
+         submit_record(false);
+-        if (!video_efb_read(argb, z)) return 0;
++        if (wait || !any) {
++            if (!video_efb_read(argb, z)) return 0;
++            any = true;
++        } else video_efb_read_late(argb, z);
+         at = rec_total;
+     }
+     uint32_t x = a >> 2 & 0x3FF, y = a >> 12 & 0x3FF;
 diff --git a/runtime/gxshader.cpp b/runtime/gxshader.cpp
 index e2519e6..a3bf05d 100644
 --- a/runtime/gxshader.cpp
@@ -2431,7 +2461,7 @@ index 0000000..7663bb5
 +void update_download();                      // the newest
 +UpdateInfo update_info();
 diff --git a/runtime/video.cpp b/runtime/video.cpp
-index 8fa3ddb..bd5a61c 100644
+index 8fa3ddb..0890e24 100644
 --- a/runtime/video.cpp
 +++ b/runtime/video.cpp
 @@ -14,14 +14,20 @@
@@ -2472,7 +2502,25 @@ index 8fa3ddb..bd5a61c 100644
  namespace {
  
  VideoOptions opt;
-@@ -81,6 +90,7 @@ struct PSUniforms {                                // gxshader.cpp's uniform blo
+@@ -47,7 +56,7 @@ constexpr int EFB_W = 640, EFB_H = 528;
+ using Clock = std::chrono::steady_clock;
+ 
+ // ---- the queue from the game ------------------------------------------------------------------
+-struct Chunk { std::vector<uint8_t> data; int frames; bool readback = false; uint32_t copy = 0; };   // copy: video_copy_read's
++struct Chunk { std::vector<uint8_t> data; int frames; bool readback = false; uint32_t copy = 0; bool late = false; };   // copy: video_copy_read's
+ std::mutex qmx;
+ std::condition_variable q_space;
+ std::deque<Chunk> q;
+@@ -59,6 +68,8 @@ std::atomic<uint32_t> xfb_addr{0}, retraces{0}, vi_lines{480};
+ std::mutex rb_mx;
+ std::condition_variable rb_cv;
+ bool rb_ready = false;
++std::vector<uint32_t> late_argb, late_z;          // video_efb_read_late's, under rb_mx
++bool late_ready = false, late_asked = false;
+ std::vector<uint32_t>*rb_argb = nullptr, *rb_z = nullptr;
+ std::vector<uint8_t>* rb_rgba = nullptr;           // video_copy_read's
+ int rb_w = 0, rb_h = 0;
+@@ -81,6 +92,7 @@ struct PSUniforms {                                // gxshader.cpp's uniform blo
  
  // ---- GL objects -------------------------------------------------------------------------------
  SDL_Window* win = nullptr;
@@ -2480,7 +2528,7 @@ index 8fa3ddb..bd5a61c 100644
  int S = 1;                                         // EFB scale
  GLuint efb_fbo, efb_col, efb_dep, copy_fbo, vao, empty_vao, vbo, quad_ibo, xf_ubo, ps_ubo, samplers[8];
  GLuint copy_prog;
-@@ -625,6 +635,7 @@ void set_ps_uniforms() {
+@@ -625,6 +637,7 @@ void set_ps_uniforms() {
      u.alpha[0] = (int32_t)(bp[0xF3] & 255);
      u.alpha[1] = (int32_t)(bp[0xF3] >> 8 & 255);
      u.alpha[2] = (int32_t)(bp[0x42] & 255);
@@ -2488,7 +2536,7 @@ index 8fa3ddb..bd5a61c 100644
      for (int m = 0; m < 8; ++m) {
          uint32_t img0 = bp[0x88 + (m & 3) + (m >= 4 ? 0x20 : 0)];
          u.texdim[m][0] = 1.0f / (float)(((img0 & 0x3FF) + 1) * 128);
-@@ -703,6 +714,8 @@ void bind_textures() {
+@@ -703,6 +716,8 @@ void bind_textures() {
              glSamplerParameteri(s, GL_TEXTURE_WRAP_T, wrap[m0 >> 2 & 3]);
              glSamplerParameteri(s, GL_TEXTURE_MAG_FILTER, (m0 >> 4 & 1) ? GL_LINEAR : GL_NEAREST);
              glSamplerParameteri(s, GL_TEXTURE_MIN_FILTER, minf[m0 >> 5 & 7]);
@@ -2497,21 +2545,22 @@ index 8fa3ddb..bd5a61c 100644
              glSamplerParameterf(s, GL_TEXTURE_LOD_BIAS, (float)(int8_t)(m0 >> 9 & 0xFF) / 32.0f);
              glSamplerParameterf(s, GL_TEXTURE_MIN_LOD, (float)(m1 & 0xFF) / 16.0f);
              glSamplerParameterf(s, GL_TEXTURE_MAX_LOD, (float)(m1 >> 8 & 0xFF) / 16.0f);
-@@ -871,44 +884,65 @@ void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces)
+@@ -871,44 +886,67 @@ void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces)
  // ---- the record -----------------------------------------------------------------------------------
  template <class T> T rd(const uint8_t*& p) { T v; std::memcpy(&v, p, sizeof v); p += sizeof v; return v; }
  
 -// The EFB at its native size: the pixel at each native position's top-left
 -// sample of the scaled EFB (rows from the top, as the EFB copies read it).
-+// The EFB at its native size: the sample at the middle of each native pixel
-+// of the scaled EFB (rows from the top, as the EFB copies read it). The card
-+// picks them: a game may read the EFB every frame, and at a high scale all
-+// of it would take longer to bring back than a frame lasts.
- void efb_readback() {
+-void efb_readback() {
 -    int W = EFB_W * S, H = EFB_H * S;
 -    std::vector<uint8_t> px((size_t)W * H * 4);
 -    std::vector<float> dz((size_t)W * H);
 -    glBindFramebuffer(GL_READ_FRAMEBUFFER, efb_fbo);
++// The EFB at its native size: the sample at the middle of each native pixel
++// of the scaled EFB (rows from the top, as the EFB copies read it). The card
++// picks them: a game may read the EFB every frame, and at a high scale all
++// of it would take longer to bring back than a frame lasts.
++void efb_readback(bool late) {
 +    static GLuint fbo = 0, col = 0, dep = 0;
 +    if (!fbo) {
 +        glCreateTextures(GL_TEXTURE_2D, 1, &col);
@@ -2543,13 +2592,15 @@ index 8fa3ddb..bd5a61c 100644
 -            (*rb_argb)[d] = (uint32_t)c[3] << 24 | (uint32_t)c[0] << 16 | (uint32_t)c[1] << 8 | c[2];
 -            (*rb_z)[d] = (uint32_t)(std::clamp(dz[s], 0.0f, 1.0f) * 16777215.0f);
 -        }
-+    rb_argb->resize(dz.size());
-+    rb_z->resize(dz.size());
++    std::vector<uint32_t>&argb = late ? late_argb : *rb_argb, &z = late ? late_z : *rb_z;
++    argb.resize(dz.size());
++    z.resize(dz.size());
 +    for (size_t d = 0; d < dz.size(); ++d) {
 +        const uint8_t* c = &px[d * 4];
-+        (*rb_argb)[d] = (uint32_t)c[3] << 24 | (uint32_t)c[0] << 16 | (uint32_t)c[1] << 8 | c[2];
-+        (*rb_z)[d] = (uint32_t)(std::clamp(dz[d], 0.0f, 1.0f) * 16777215.0f);
++        argb[d] = (uint32_t)c[3] << 24 | (uint32_t)c[0] << 16 | (uint32_t)c[1] << 8 | c[2];
++        z[d] = (uint32_t)(std::clamp(dz[d], 0.0f, 1.0f) * 16777215.0f);
 +    }
++    if (late) { late_ready = true; return; }
      rb_ready = true;
      rb_cv.notify_all();
  }
@@ -2588,7 +2639,7 @@ index 8fa3ddb..bd5a61c 100644
      }
      rb_ready = true;
      rb_cv.notify_all();
-@@ -1026,7 +1060,7 @@ namespace {
+@@ -1026,7 +1064,7 @@ namespace {
  // centred too (360 for a game letterboxing 16:9 on a 4:3 screen).
  struct Rect { float x, y, w, h; };
  Rect picture_rect(float w, float h) {
@@ -2597,7 +2648,7 @@ index 8fa3ddb..bd5a61c 100644
      float sw = w, sh = w / aspect;
      if (sh > h) { sh = h; sw = h * aspect; }
      float ph = sh * (float)std::min<uint32_t>(vi_lines.load(), 480) / 480;
-@@ -1042,7 +1076,9 @@ Rect picture_rect(float w, float h) {
+@@ -1042,7 +1080,9 @@ Rect picture_rect(float w, float h) {
  // (video_classic); a file without one takes the defaults' for it.
  // a key or a mouse button (mask); drag: only while the mouse moves fast with the button held;
  // classic: bits are the Classic's (KPAD's bits, and the sticks' directions from kStick)
@@ -2608,7 +2659,7 @@ index 8fa3ddb..bd5a61c 100644
  // not Remote buttons: the Remote raised, pointing up (PadState::tilt)
  constexpr uint32_t kRaisePlus = 1u << 24, kRaiseMinus = 1u << 25;
  constexpr uint32_t kWalk = 1u << 26;                // the Nunchuk's stick at half its travel
-@@ -1055,6 +1091,9 @@ std::vector<Binding> bindings;
+@@ -1055,6 +1095,9 @@ std::vector<Binding> bindings;
  int keys_input = INPUT_MODE_AUTO;                        // the key file's Input
  bool face_by_label = false;                         // the key file's Face Buttons = Label
  float dead_zone = 0.15f;                            // the key file's Dead Zone: of the sticks' travel, radial
@@ -2618,7 +2669,7 @@ index 8fa3ddb..bd5a61c 100644
  
  const char* DEFAULT_KEYS =
      "# wiiboot's keys: each Wii Remote button, then the keys and mouse buttons that press it.\n"
-@@ -1111,15 +1150,92 @@ const char* DEFAULT_KEYS =
+@@ -1111,15 +1154,92 @@ const char* DEFAULT_KEYS =
      "Right Stick Left  =\n"
      "Right Stick Right =\n";
  
@@ -2714,7 +2765,7 @@ index 8fa3ddb..bd5a61c 100644
      struct Btn { const char* name; uint32_t bits; };
      static const Btn buttons[] = {{"A", 0x0800}, {"B", 0x0400}, {"Up", 0x0008}, {"Down", 0x0004},
                                    {"Left", 0x0001}, {"Right", 0x0002}, {"Plus", 0x0010}, {"Minus", 0x1000},
-@@ -1139,7 +1255,7 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
+@@ -1139,7 +1259,7 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
      static const Btn mice[] = {{"Mouse Left", SDL_BUTTON_LMASK}, {"Mouse Right", SDL_BUTTON_RMASK},
                                 {"Mouse Middle", SDL_BUTTON_MMASK}, {"Mouse X1", SDL_BUTTON_X1MASK},
                                 {"Mouse X2", SDL_BUTTON_X2MASK}};
@@ -2723,7 +2774,7 @@ index 8fa3ddb..bd5a61c 100644
      size_t start = 0;
      for (int line = 1; start < text.size(); ++line) {
          size_t end = text.find('\n', start);
-@@ -1149,13 +1265,15 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
+@@ -1149,13 +1269,15 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
          if (l.empty() || l[0] == '#') continue;
          if (l[0] == '[') {
              std::string sec = trim(l.substr(1, l.find(']') - 1));
@@ -2744,7 +2795,7 @@ index 8fa3ddb..bd5a61c 100644
          size_t eq = l.find('=');
          std::string lhs = eq == std::string::npos ? l : trim(l.substr(0, eq));
          std::string rest = eq == std::string::npos ? std::string() : trim(l.substr(eq + 1));
-@@ -1180,6 +1298,28 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
+@@ -1180,6 +1302,28 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
                  continue;
              }
          }
@@ -2773,7 +2824,7 @@ index 8fa3ddb..bd5a61c 100644
          const Btn* b = nullptr;
          if (eq != std::string::npos) {
              if (in_classic) {
-@@ -1203,7 +1343,14 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
+@@ -1203,7 +1347,14 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
              std::string name = trim(rest.substr(p, q - p));
              p = q + 1;
              if (name.empty()) continue;
@@ -2789,7 +2840,7 @@ index 8fa3ddb..bd5a61c 100644
              for (const Btn& m : mice)
                  if (SDL_strcasecmp(name.c_str(), m.name) == 0) k.mouse = m.bits;
              static const Btn drags[] = {{"Drag Left", SDL_BUTTON_LMASK}, {"Drag Right", SDL_BUTTON_RMASK},
-@@ -1215,25 +1362,31 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
+@@ -1215,25 +1366,31 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
              bindings.push_back(k);
          }
      }
@@ -2825,7 +2876,7 @@ index 8fa3ddb..bd5a61c 100644
  }
  
  // ---- gamepads, as Classic Controllers ----------------------------------------------------------
-@@ -1242,9 +1395,49 @@ void load_keys(const std::string& path) {
+@@ -1242,9 +1399,49 @@ void load_keys(const std::string& path) {
  // the keyboard's alone).
  SDL_Gamepad* chan_pad[4] = {};
  std::atomic<bool> rumble_want[4];
@@ -2875,7 +2926,7 @@ index 8fa3ddb..bd5a61c 100644
      for (SDL_Gamepad* g : chan_pad)
          if (g && SDL_GetGamepadID(g) == id) return;
      int first = input_mode() == INPUT_MODE_KEYBOARD ? 1 : 0, chan = -1;
-@@ -1254,6 +1447,11 @@ void pad_added(SDL_JoystickID id) {
+@@ -1254,6 +1451,11 @@ void pad_added(SDL_JoystickID id) {
      SDL_Gamepad* g = SDL_OpenGamepad(id);
      if (!g) { rt_log("video: pad %s: %s", SDL_GetGamepadNameForID(id), SDL_GetError()); return; }
      chan_pad[chan] = g;
@@ -2887,7 +2938,7 @@ index 8fa3ddb..bd5a61c 100644
      rt_log("video: pad \"%s\" (%s) on channel %d%s", SDL_GetGamepadName(g),
             SDL_GetGamepadStringForType(SDL_GetGamepadType(g)), chan + 1,
             chan == 0 && input_mode() == INPUT_MODE_AUTO ? ", with the keyboard and the mouse" : "");
-@@ -1272,7 +1470,7 @@ float axis(SDL_Gamepad* g, SDL_GamepadAxis a) { return std::clamp(SDL_GetGamepad
+@@ -1272,7 +1474,7 @@ float axis(SDL_Gamepad* g, SDL_GamepadAxis a) { return std::clamp(SDL_GetGamepad
  
  // a stick through the dead zone (radial, the rest of the travel rescaled to
  // 0..1), y up
@@ -2896,7 +2947,7 @@ index 8fa3ddb..bd5a61c 100644
      x = axis(g, ax);
      y = -axis(g, ay);
      float m = std::hypot(x, y);
-@@ -1314,8 +1512,8 @@ ClassicState classic_from_pad(SDL_Gamepad* g) {
+@@ -1314,8 +1516,8 @@ ClassicState classic_from_pad(SDL_Gamepad* g) {
      if (axis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.5f) s.buttons |= CL_ZR;
      s.lt = s.buttons & CL_L ? 1.0f : 0.0f;
      s.rt = s.buttons & CL_R ? 1.0f : 0.0f;
@@ -2907,7 +2958,7 @@ index 8fa3ddb..bd5a61c 100644
      return s;
  }
  
-@@ -1337,6 +1535,7 @@ void update_rumble() {
+@@ -1337,6 +1539,7 @@ void update_rumble() {
      static Clock::time_point renewed[4];
      auto now = Clock::now();
      for (int i = 0; i < 4; ++i) {
@@ -2915,7 +2966,7 @@ index 8fa3ddb..bd5a61c 100644
          bool want = rumble_want[i].load() && chan_pad[i];
          if (want && (!on[i] || now - renewed[i] > std::chrono::milliseconds(500))) {
              SDL_RumbleGamepad(chan_pad[i], 0x6000, 0xA000, 1000);
-@@ -1348,12 +1547,97 @@ void update_rumble() {
+@@ -1348,12 +1551,97 @@ void update_rumble() {
      }
  }
  
@@ -3013,7 +3064,7 @@ index 8fa3ddb..bd5a61c 100644
      // the mouse's speed, in window heights a second over the last 40 ms or so;
      // a drag counts from kDragSpeed, and lasts kDragHold after it slows
      // down, so that a quick flick still gives the game a few samples
-@@ -1377,11 +1661,18 @@ void update_pad() {
+@@ -1377,11 +1665,18 @@ void update_pad() {
      }
      bool dragging = Clock::now() < drag_until;
      uint32_t cl = 0;                                          // the Classic's buttons and stick directions from keys
@@ -3033,7 +3084,7 @@ index 8fa3ddb..bd5a61c 100644
          p.buttons |= k.bits;
          if (k.shake) p.shake = true;
          if (k.bits & kRaisePlus) p.tilt = 1;
-@@ -1396,9 +1687,21 @@ void update_pad() {
+@@ -1396,9 +1691,21 @@ void update_pad() {
          if (p.buttons & kWalk) { p.sx *= 0.5f; p.sy *= 0.5f; }
      }
      p.buttons &= ~(kRaisePlus | kRaiseMinus | kWalk | (kStick * 0xF));
@@ -3056,7 +3107,7 @@ index 8fa3ddb..bd5a61c 100644
          // -1..1 spans the picture as present() shows it, so that the game's
          // cursor lands under the mouse
          Rect r = picture_rect((float)ww, (float)wh);
-@@ -1406,6 +1709,71 @@ void update_pad() {
+@@ -1406,6 +1713,71 @@ void update_pad() {
          p.y = (my - r.y) / r.h * 2 - 1;
          p.pointer = p.x >= -1 && p.x <= 1 && p.y >= -1 && p.y <= 1;
      }
@@ -3128,7 +3179,7 @@ index 8fa3ddb..bd5a61c 100644
      // over the picture the game draws its own cursor, as on the Wii
      static bool hidden = false;
      if (p.pointer != hidden) {
-@@ -1413,8 +1781,9 @@ void update_pad() {
+@@ -1413,8 +1785,9 @@ void update_pad() {
          if (hidden) SDL_HideCursor(); else SDL_ShowCursor();
      }
      // WIIKIT_PAD="45:A 50.5:@0.2,-0.1 51:A": at each time (seconds from
@@ -3140,7 +3191,7 @@ index 8fa3ddb..bd5a61c 100644
      static const char* script = std::getenv("WIIKIT_PAD");
      uint32_t scripted = 0;
      static const Clock::time_point t0 = Clock::now();
-@@ -1431,11 +1800,15 @@ void update_pad() {
+@@ -1431,11 +1804,15 @@ void update_pad() {
                  float x = std::strtof(q + 1, &e), y = std::strtof(e + 1, &e);
                  if (t >= at) { sx = x; sy = y; spointer = true; }
                  q = e;
@@ -3158,7 +3209,7 @@ index 8fa3ddb..bd5a61c 100644
                      const char* n = std::strchr(names, *q);
                      if (n && t >= at && t < at + 0.15) scripted |= bits[n - names];
                      if (*q == 'X' && t >= at && t < at + 0.15) p.shake = true;
-@@ -1443,7 +1816,7 @@ void update_pad() {
+@@ -1443,7 +1820,7 @@ void update_pad() {
              }
              while (*q == ' ') ++q;
          }
@@ -3167,7 +3218,7 @@ index 8fa3ddb..bd5a61c 100644
      }
      p.buttons |= scripted;
      // the Classic Controllers: channel 1 the keys, the mouse's buttons and
-@@ -1473,16 +1846,393 @@ void update_pad() {
+@@ -1473,16 +1850,393 @@ void update_pad() {
      for (int i = 0; i < 4; ++i)
          if (chan_pad[i] && !(i == 0 && mode == INPUT_MODE_KEYBOARD)) merge(c[i], classic_from_pad(chan_pad[i]));
      update_rumble();
@@ -3562,7 +3613,7 @@ index 8fa3ddb..bd5a61c 100644
      glDisable(GL_SCISSOR_TEST);
      glColorMask(1, 1, 1, 1);
      glClearColor(0, 0, 0, 1);
-@@ -1495,9 +2245,19 @@ void present() {
+@@ -1495,9 +2249,19 @@ void present() {
          int dx = (int)std::lround(r.x), dy = (int)std::lround(r.y);
          int dw = (int)std::lround(r.w), dh = (int)std::lround(r.h);
          glNamedFramebufferTexture(copy_fbo, GL_COLOR_ATTACHMENT0, t.name, 0);
@@ -3583,7 +3634,7 @@ index 8fa3ddb..bd5a61c 100644
      if (opt.dump_dir && cnt.presents % (uint64_t)opt.dump_every == 0 && ww > 0 && wh > 0) {
          std::vector<uint8_t> px((size_t)ww * wh * 4), flip(px.size());   // the window, as shown
          glReadPixels(0, 0, ww, wh, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-@@ -1507,7 +2267,9 @@ void present() {
+@@ -1507,7 +2271,9 @@ void present() {
          std::snprintf(name, sizeof name, "/frame_%06llu.png", (unsigned long long)cnt.presents);
          write_png(std::string(opt.dump_dir) + name, ww, wh, flip.data());
      }
@@ -3594,7 +3645,7 @@ index 8fa3ddb..bd5a61c 100644
  }
  
  void setup() {
-@@ -1589,7 +2351,20 @@ void setup() {
+@@ -1589,7 +2355,20 @@ void setup() {
  
  // ---- the game's side ------------------------------------------------------------------------------
  bool video_enabled() { return opt.enabled; }
@@ -3616,7 +3667,34 @@ index 8fa3ddb..bd5a61c 100644
  
  VideoPerf g_vperf;
  bool g_vperf_on = std::getenv("WIIKIT_PERF") != nullptr;
-@@ -1691,14 +2466,72 @@ ClassicState video_classic(int chan) {
+@@ -1622,8 +2401,26 @@ bool video_submit(std::vector<uint8_t>& rec, int frames, int wait_ms) {
+     return true;
+ }
+ 
++bool video_efb_read_late(std::vector<uint32_t>& argb, std::vector<uint32_t>& z) {
++    if (!opt.enabled) return false;
++    std::unique_lock<std::mutex> lk(rb_mx);
++    const bool had = late_ready;
++    if (had) { argb.swap(late_argb); z.swap(late_z); late_ready = late_asked = false; }
++    if (late_asked) return had;
++    late_asked = true;
++    {
++        std::lock_guard<std::mutex> ql(qmx);
++        q.push_back(Chunk{{}, 0, true, 0, true});
++    }
++    lk.unlock();
++    if (wake) SDL_SignalSemaphore(wake);
++    return had;
++}
++
+ bool video_efb_read(std::vector<uint32_t>& argb, std::vector<uint32_t>& z) {
+     if (!opt.enabled) return false;
++    const auto t0 = Clock::now();
++    struct Time { Clock::time_point t0; ~Time() { if (g_vperf_on) g_vperf.efb += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count(); } } timed{t0};
+     std::unique_lock<std::mutex> lk(rb_mx);
+     rb_argb = &argb;
+     rb_z = &z;
+@@ -1691,14 +2488,72 @@ ClassicState video_classic(int chan) {
  void video_set_rumble(int chan, bool on) {
      if (chan >= 0 && chan < 4) rumble_want[chan] = on;
  }
@@ -3689,7 +3767,7 @@ index 8fa3ddb..bd5a61c 100644
      SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
      SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 5);
      SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-@@ -1708,9 +2541,8 @@ void video_run(const char* title) {
+@@ -1708,9 +2563,8 @@ void video_run(const char* title) {
      // 720 lines at the screen's shape unless --window says otherwise;
      // fullscreen is SDL's borderless one at the desktop's mode: the other
      // windows stay, and the picture keeps its shape with bars at the sides
@@ -3700,7 +3778,7 @@ index 8fa3ddb..bd5a61c 100644
      win = SDL_CreateWindow(title, w0, h0, wflags);
      if (!win) rt_die("video: SDL_CreateWindow: %s", SDL_GetError());
      SDL_GLContext ctx = SDL_GL_CreateContext(win);
-@@ -1719,6 +2551,13 @@ void video_run(const char* title) {
+@@ -1719,6 +2573,13 @@ void video_run(const char* title) {
      SDL_GL_SetSwapInterval(0);                   // VI paces the presents
      if (!gl_load()) rt_die("video: OpenGL functions missing");
      rt_log("video: %s, %s", (const char*)glGetString(GL_RENDERER), (const char*)glGetString(GL_VERSION));
@@ -3714,7 +3792,7 @@ index 8fa3ddb..bd5a61c 100644
      if (debug) {
          glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
          glDebugMessageCallback(gl_debug, nullptr);
-@@ -1726,42 +2565,67 @@ void video_run(const char* title) {
+@@ -1726,42 +2587,67 @@ void video_run(const char* title) {
      wake = SDL_CreateSemaphore(0);
      load_keys(opt.keys.empty() ? std::string("keys.txt") : opt.keys);
      if (opt.scale <= 0) {
@@ -3788,7 +3866,7 @@ index 8fa3ddb..bd5a61c 100644
                  const SDL_MessageBoxButtonData buttons[] = {
                      {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 0, "Resume"},
                      {0, 1, "Quit"}};
-@@ -1769,21 +2633,27 @@ void video_run(const char* title) {
+@@ -1769,21 +2655,27 @@ void video_run(const char* title) {
                                            2, buttons, nullptr};
                  int choice = 0;
                  SDL_SetWindowRelativeMouseMode(win, false);
@@ -3817,7 +3895,7 @@ index 8fa3ddb..bd5a61c 100644
          {
              bool rel = want_relative && (SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS);
              if (rel != SDL_GetWindowRelativeMouseMode(win)) SDL_SetWindowRelativeMouseMode(win, rel);
-@@ -1798,21 +2668,29 @@ void video_run(const char* title) {
+@@ -1798,21 +2690,29 @@ void video_run(const char* title) {
              double s = std::chrono::duration<double>(now - t_title).count();
              char buf[256];
              std::snprintf(buf, sizeof buf, "%s  |  %.1f fps", base_title.c_str(), (double)(cnt.frames - frames_then) / s);
@@ -3827,12 +3905,14 @@ index 8fa3ddb..bd5a61c 100644
              if (g_vperf_on && cnt.frames > frames_then) {
                  double f = (double)(cnt.frames - frames_then);
                  auto ms = [&](std::atomic<uint64_t>& a) { return (double)a.exchange(0) / 1e6 / f; };
-                 double vtx = ms(g_vperf.vtx), tex = ms(g_vperf.tex), wait = ms(g_vperf.wait), draw = ms(g_vperf.draw),
+-                double vtx = ms(g_vperf.vtx), tex = ms(g_vperf.tex), wait = ms(g_vperf.wait), draw = ms(g_vperf.draw),
++                double vtx = ms(g_vperf.vtx), tex = ms(g_vperf.tex), wait = ms(g_vperf.wait), efb = ms(g_vperf.efb), draw = ms(g_vperf.draw),
                         pres = ms(g_vperf.present);
-                 rt_log("perf: %.1f fps; frame %.1f ms; game thread: vertices %.1f, textures %.1f, waiting for the renderer %.1f; "
+-                rt_log("perf: %.1f fps; frame %.1f ms; game thread: vertices %.1f, textures %.1f, waiting for the renderer %.1f; "
 -                       "renderer %.1f, presenting %.1f ms", f / s, 1000.0 * s / f, vtx, tex, wait, draw, pres);
++                rt_log("perf: %.1f fps; frame %.1f ms; game thread: vertices %.1f, textures %.1f, waiting for the renderer %.1f, for EFB reads %.1f; "
 +                       "renderer %.1f, presenting %.1f ms; between presents %.1f to %.1f (retraces %.1f); "
-+                       "longest: events %.1f, pads %.1f, records %.1f, waiting %.1f, presenting %.1f, title %.1f", f / s, 1000.0 * s / f, vtx, tex, wait, draw, pres,
++                       "longest: events %.1f, pads %.1f, records %.1f, waiting %.1f, presenting %.1f, title %.1f", f / s, 1000.0 * s / f, vtx, tex, wait, efb, draw, pres,
 +                       gap_min, gap_max, retrace_gap.exchange(0) / 1000.0, longest[0], longest[1], longest[2], longest[3], longest[4], longest[5]);
 +                for (double& l : longest) l = 0;
 +                gap_min = 1e9; gap_max = 0;
@@ -3850,7 +3930,16 @@ index 8fa3ddb..bd5a61c 100644
              Chunk c;
              {
                  std::lock_guard<std::mutex> lk(qmx);
-@@ -1834,14 +2712,24 @@ void video_run(const char* title) {
+@@ -1820,7 +2720,7 @@ void video_run(const char* title) {
+                 c = std::move(q.front());
+                 q.pop_front();
+             }
+-            if (c.readback) { if (c.copy) copy_readback(c.copy); else efb_readback(); busy = true; continue; }
++            if (c.readback) { if (c.copy) copy_readback(c.copy); else efb_readback(c.late); busy = true; continue; }
+             auto te = Clock::now();
+             exec(c.data);
+             if (g_vperf_on) g_vperf.draw += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - te).count();
+@@ -1834,14 +2734,24 @@ void video_run(const char* title) {
              busy = true;
              if (retraces.load() != seen) break;
          }
@@ -3876,10 +3965,18 @@ index 8fa3ddb..bd5a61c 100644
      }
  }
 diff --git a/runtime/video.h b/runtime/video.h
-index 3853216..63beec4 100644
+index 3853216..065b15d 100644
 --- a/runtime/video.h
 +++ b/runtime/video.h
-@@ -61,6 +61,7 @@ bool video_efb_read(std::vector<uint32_t>& argb, std::vector<uint32_t>& z);
+@@ -57,10 +57,15 @@ void video_set_lines(uint32_t lines);        // VI: lines of picture scanned out
+ // 640 x 528, ARGB and 24-bit Z per pixel, rows top first. Waits for the
+ // renderer; false with --no-video.
+ bool video_efb_read(std::vector<uint32_t>& argb, std::vector<uint32_t>& z);
++// The same without waiting: what the last such read-back brought (false when
++// none has arrived since), and the next one asked for, of everything
++// submitted so far.
++bool video_efb_read_late(std::vector<uint32_t>& argb, std::vector<uint32_t>& z);
+ // the EFB copy to texture at addr, at its native size w x h, as RGBA rows
  // from the top (as a texture unit reads it); in the queue's order
  bool video_copy_read(uint32_t addr, int w, int h, std::vector<uint8_t>& rgba);
  
@@ -3887,7 +3984,7 @@ index 3853216..63beec4 100644
  struct VideoOptions {
      bool enabled = true;
      int scale = 0;                           // internal resolution: EFB x scale; 0 = from the window's height
-@@ -68,6 +69,7 @@ struct VideoOptions {
+@@ -68,6 +73,7 @@ struct VideoOptions {
      const char* dump_dir = nullptr;          // PNGs of presented frames
      int dump_every = 60;                     // one PNG every N retraces
      double quit_after = 0;                   // seconds; 0 = run until the window closes
@@ -3895,7 +3992,7 @@ index 3853216..63beec4 100644
      bool widescreen = false;                 // the console's screen is 16:9 (SYSCONF), else 4:3
      bool fullscreen = false;                 // start fullscreen (borderless, at the desktop's mode)
      int window_w = 0, window_h = 0;          // the window's size; 0 = 720 lines at the screen's shape
-@@ -82,6 +84,7 @@ struct VideoOptions {
+@@ -82,6 +88,7 @@ struct VideoOptions {
  };
  enum { INPUT_MODE_AUTO, INPUT_MODE_PAD, INPUT_MODE_KEYBOARD };
  void video_configure(const VideoOptions& o);
@@ -3903,7 +4000,7 @@ index 3853216..63beec4 100644
  // The host's input as a Wii Remote (read by wpad.cpp): WPAD core button
  // bits; the pointer over the picture VI shows, -1..1 with y down, when the
  // mouse is inside it; shake while the Remote is to be shaken.
-@@ -89,7 +92,8 @@ void video_configure(const VideoOptions& o);
+@@ -89,7 +96,8 @@ void video_configure(const VideoOptions& o);
  // sign of KPAD's acc.z then, while a game's expectation is found out)
  // The Nunchuk (for a game that plays with one: wpad_set_nunchuk): C and Z in
  // buttons (KPAD's 0x4000, 0x2000), its stick sx, sy (-1..1, y up).
@@ -3913,6 +4010,14 @@ index 3853216..63beec4 100644
  PadState video_pad();
  // A Classic Controller on each of the four channels (for a game that plays
  // with one: wpad_set_classic). Gamepads (SDL's: XInput, DualShock and
+@@ -115,6 +123,7 @@ struct VideoPerf {
+     std::atomic<uint64_t> vtx{0};       // guest side: decoding vertices
+     std::atomic<uint64_t> tex{0};       // guest side: decoding textures
+     std::atomic<uint64_t> wait{0};      // guest side: waiting for the renderer to take a record
++    std::atomic<uint64_t> efb{0};       // guest side: waiting for an EFB read-back
+     std::atomic<uint64_t> draw{0};      // the renderer: executing records
+     std::atomic<uint64_t> present{0};   // the renderer: presenting (the swap waits for the GPU)
+ };
 diff --git a/runtime/wiiboot.cpp b/runtime/wiiboot.cpp
 index 245344a..3126a1b 100644
 --- a/runtime/wiiboot.cpp

@@ -29,7 +29,7 @@ games can be ported to native Recomp**. Any amount helps, and thank you!
 
 ## Download (Windows)
 
-Get the latest `SMG2WiiRecomp-v<version>-Windows-x64.zip` from the
+Get the latest `SMG2WiiRecomp-vX.Y.Z-Windows-x64.zip` from the
 [Releases page](https://github.com/mpolizel/SMG2WiiRecomp/releases).
 
 The zip is a **setup pack**: it contains the recompiler and the build tools,

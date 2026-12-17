@@ -1,5 +1,17 @@
 # Status
 
+## 0.0.5rc (2026-12-17)
+
+EFB peeks no longer stop the game (`gx_efb_peek`). The game reads the picture
+back almost every frame, for its lens flares; each read made the game wait
+until the GPU had drawn everything, so the CPU and the GPU took turns. A player
+with a GTX 1660 SUPER at x3 found it slow most of the time. Now only the first
+peek waits; later ones read the last read-back, a frame or two old, and ask for
+the next. Measured over 2 minutes of the prologue at x8 on an RTX 5070: the
+game thread waited 4 to 6 ms a frame for read-backs, now 0, and the pictures
+are the same. Not checked on a slower card, nor in a scene with the sun's lens
+flare. `WIIKIT_EFB_WAIT=1` waits every time, as before.
+
 ## 0.0.4rc (2026-12-16)
 
 Updates (`wiikit/runtime/update.cpp` finds, downloads and checks a release
