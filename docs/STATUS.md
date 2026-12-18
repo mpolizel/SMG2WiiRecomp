@@ -1,5 +1,14 @@
 # Status
 
+## 0.0.6rc (2026-12-18)
+
+Presents wait for the display's refresh (swap interval 1; `WIIKIT_VSYNC=0` as
+before). With no wait, the driver showed each frame as soon as it was done,
+and in full screen that tore: a player with an RTX 4080 SUPER saw it. Windowed,
+the desktop's compositor waited anyway. Checked windowed: 60 frames a second,
+16 to 17 ms between presents, as before. Not checked in full screen, where the
+tearing was. HDR presents through DXGI's flip model, which does not tear.
+
 ## 0.0.5rc (2026-12-17)
 
 EFB peeks no longer stop the game (`gx_efb_peek`). The game reads the picture

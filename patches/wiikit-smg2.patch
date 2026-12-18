@@ -2461,7 +2461,7 @@ index 0000000..7663bb5
 +void update_download();                      // the newest
 +UpdateInfo update_info();
 diff --git a/runtime/video.cpp b/runtime/video.cpp
-index 8fa3ddb..0890e24 100644
+index 8fa3ddb..61286a0 100644
 --- a/runtime/video.cpp
 +++ b/runtime/video.cpp
 @@ -14,14 +14,20 @@
@@ -3767,7 +3767,7 @@ index 8fa3ddb..0890e24 100644
      SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
      SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 5);
      SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-@@ -1708,9 +2563,8 @@ void video_run(const char* title) {
+@@ -1708,17 +2563,30 @@ void video_run(const char* title) {
      // 720 lines at the screen's shape unless --window says otherwise;
      // fullscreen is SDL's borderless one at the desktop's mode: the other
      // windows stay, and the picture keeps its shape with bars at the sides
@@ -3778,8 +3778,17 @@ index 8fa3ddb..0890e24 100644
      win = SDL_CreateWindow(title, w0, h0, wflags);
      if (!win) rt_die("video: SDL_CreateWindow: %s", SDL_GetError());
      SDL_GLContext ctx = SDL_GL_CreateContext(win);
-@@ -1719,6 +2573,13 @@ void video_run(const char* title) {
-     SDL_GL_SetSwapInterval(0);                   // VI paces the presents
+     if (!ctx) rt_die("video: no OpenGL 4.5 context: %s", SDL_GetError());
+     SDL_GL_MakeCurrent(win, ctx);
+-    SDL_GL_SetSwapInterval(0);                   // VI paces the presents
++    // VI paces the presents, and each waits for the display's next refresh:
++    // without that, in full screen the driver shows a frame the moment it is
++    // done, in the middle of the screen's scan, a tear. Windowed, the
++    // desktop's compositor waited anyway. WIIKIT_VSYNC=0: no wait.
++    {
++        const char* vs = std::getenv("WIIKIT_VSYNC");
++        SDL_GL_SetSwapInterval(vs && *vs == '0' ? 0 : 1);
++    }
      if (!gl_load()) rt_die("video: OpenGL functions missing");
      rt_log("video: %s, %s", (const char*)glGetString(GL_RENDERER), (const char*)glGetString(GL_VERSION));
 +    if (SDL_GL_ExtensionSupported("GL_EXT_texture_filter_anisotropic") || SDL_GL_ExtensionSupported("GL_ARB_texture_filter_anisotropic")) {
@@ -3792,7 +3801,7 @@ index 8fa3ddb..0890e24 100644
      if (debug) {
          glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
          glDebugMessageCallback(gl_debug, nullptr);
-@@ -1726,42 +2587,67 @@ void video_run(const char* title) {
+@@ -1726,42 +2594,67 @@ void video_run(const char* title) {
      wake = SDL_CreateSemaphore(0);
      load_keys(opt.keys.empty() ? std::string("keys.txt") : opt.keys);
      if (opt.scale <= 0) {
@@ -3866,7 +3875,7 @@ index 8fa3ddb..0890e24 100644
                  const SDL_MessageBoxButtonData buttons[] = {
                      {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 0, "Resume"},
                      {0, 1, "Quit"}};
-@@ -1769,21 +2655,27 @@ void video_run(const char* title) {
+@@ -1769,21 +2662,27 @@ void video_run(const char* title) {
                                            2, buttons, nullptr};
                  int choice = 0;
                  SDL_SetWindowRelativeMouseMode(win, false);
@@ -3895,7 +3904,7 @@ index 8fa3ddb..0890e24 100644
          {
              bool rel = want_relative && (SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS);
              if (rel != SDL_GetWindowRelativeMouseMode(win)) SDL_SetWindowRelativeMouseMode(win, rel);
-@@ -1798,21 +2690,29 @@ void video_run(const char* title) {
+@@ -1798,21 +2697,29 @@ void video_run(const char* title) {
              double s = std::chrono::duration<double>(now - t_title).count();
              char buf[256];
              std::snprintf(buf, sizeof buf, "%s  |  %.1f fps", base_title.c_str(), (double)(cnt.frames - frames_then) / s);
@@ -3930,7 +3939,7 @@ index 8fa3ddb..0890e24 100644
              Chunk c;
              {
                  std::lock_guard<std::mutex> lk(qmx);
-@@ -1820,7 +2720,7 @@ void video_run(const char* title) {
+@@ -1820,7 +2727,7 @@ void video_run(const char* title) {
                  c = std::move(q.front());
                  q.pop_front();
              }
@@ -3939,7 +3948,7 @@ index 8fa3ddb..0890e24 100644
              auto te = Clock::now();
              exec(c.data);
              if (g_vperf_on) g_vperf.draw += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - te).count();
-@@ -1834,14 +2734,24 @@ void video_run(const char* title) {
+@@ -1834,14 +2741,24 @@ void video_run(const char* title) {
              busy = true;
              if (retraces.load() != seen) break;
          }
